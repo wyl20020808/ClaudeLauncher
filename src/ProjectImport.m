@@ -252,7 +252,8 @@ static int RegistrationDirectory(NSString *profile, NSString *organization) {
     }
     return fd;
 }
-static NSString *WriteTemporary(int directory, NSString *temporary, NSData *data) {
+// stamp (nanoseconds, 0 for none) is set and checked before publication, so a copy never appears with another time.
+static NSString *WriteTemporary(int directory, NSString *temporary, NSData *data, long long stamp) {
     int file = openat(directory,temporary.fileSystemRepresentation,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if (file < 0) return L(@"无法独占创建临时文件。");
     const char *bytes = data.bytes; NSUInteger written = 0;
@@ -262,7 +263,12 @@ static NSString *WriteTemporary(int directory, NSString *temporary, NSData *data
         if (n <= 0) break;
         written += (NSUInteger)n;
     }
-    BOOL ready = written == data.length && fsync(file) == 0; close(file);
+    BOOL ready = written == data.length && fsync(file) == 0;
+    if (ready && stamp > 0) {
+        struct timespec time = {(time_t)(stamp/1000000000LL),(long)(stamp%1000000000LL)}, times[2] = {time,time}; struct stat info;
+        if (futimens(file,times) != 0 || fstat(file,&info) != 0 || info.st_mtimespec.tv_sec*1000000000LL+info.st_mtimespec.tv_nsec != stamp) { close(file); return L(@"无法保留来源会话的修改时间。"); }
+    }
+    close(file);
     return ready ? nil : L(@"写入失败，原有文件未覆盖。");
 }
 // Compatibility is judged by format, not version (SPEC 写入, 2026-11-04): with existing records, at least one must start with
@@ -293,9 +299,9 @@ BOOL SessionRecordFormatKnown(NSString *directory) {
     if (fd < 0) return NO;
     BOOL known = RecordFormatKnown(fd); close(fd); return known;
 }
-static NSString *PublishExclusive(int directory, NSString *name, NSData *data, NSString *(^guard)(void)) {
+static NSString *PublishExclusive(int directory, NSString *name, NSData *data, long long stamp, NSString *(^guard)(void)) {
     NSString *temporary = [@".claude-launcher-session-" stringByAppendingString:NSUUID.UUID.UUIDString];
-    NSString *failure = WriteTemporary(directory,temporary,data) ?: guard();
+    NSString *failure = WriteTemporary(directory,temporary,data,stamp) ?: guard();
     if (!failure && renameatx_np(directory,temporary.fileSystemRepresentation,directory,name.fileSystemRepresentation,RENAME_EXCL) != 0)
         failure = L(@"无法原子发布新文件，未覆盖任何同名文件。");
     unlinkat(directory,temporary.fileSystemRepresentation,0);
@@ -303,7 +309,7 @@ static NSString *PublishExclusive(int directory, NSString *name, NSData *data, N
     return failure;
 }
 NSString *PublishSyncedSession(NSString *profile, NSString *organization, NSString *configFolder, NSString *slug, NSString *session,
-                               NSData *transcript, NSData *record, NSString *(^guard)(void)) {
+                               NSData *transcript, NSData *record, long long stamp, NSString *(^guard)(void)) {
     NSString *failure = guard();
     if (failure) return failure;
     if (!UUIDString(session) || !slug.length || [slug containsString:@"/"]) return L(@"会话标识或项目目录名无效。");
@@ -321,9 +327,9 @@ NSString *PublishSyncedSession(NSString *profile, NSString *organization, NSStri
     }
     if (folder < 0) failure = L(@"目标账号的项目目录无法安全打开，未写入。");
     NSString *name = [session stringByAppendingString:@".jsonl"];
-    if (!failure) failure = PublishExclusive(folder,name,transcript,guard);
+    if (!failure) failure = PublishExclusive(folder,name,transcript,stamp,guard);
     if (!failure) {
-        failure = PublishExclusive(records,[NSString stringWithFormat:@"local_%@.json",session],record,guard);
+        failure = PublishExclusive(records,[NSString stringWithFormat:@"local_%@.json",session],record,0,guard);
         if (failure) unlinkat(folder,name.fileSystemRepresentation,0);
     }
     if (config >= 0) close(config);
@@ -376,7 +382,7 @@ static NSData *RecordData(NSDictionary *record) {
     return [[NSString stringWithFormat:@"{%@}",[fields componentsJoinedByString:@","]] dataUsingEncoding:NSUTF8StringEncoding];
 }
 NSString *ReplaceSyncedSession(NSString *profile, NSString *organization, NSString *configFolder, NSString *slug, NSString *session,
-                               NSData *transcript, NSData *record, long long stamp, NSURL *(^trash)(NSURL *path), NSString *(^guard)(void)) {
+                               NSData *transcript, NSData *record, long long stamp, NSDictionary *expected, NSURL *(^trash)(NSURL *path), NSString *(^guard)(void)) {
     NSString *failure = guard();
     if (failure) return failure;
     if (!UUIDString(session) || !slug.length || [slug containsString:@"/"]) return L(@"会话标识或项目目录名无效。");
@@ -388,6 +394,9 @@ NSString *ReplaceSyncedSession(NSString *profile, NSString *organization, NSStri
     NSString *transcriptTemporary = nil, *recordTemporary = nil, *recordName = nil, *freshName = [NSString stringWithFormat:@"local_%@.json",session];
     if (folder < 0 || fstatat(folder,name.fileSystemRepresentation,&info,AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(info.st_mode) || info.st_uid != getuid() || info.st_nlink != 1) failure = L(@"目标账号里的旧版本无法安全打开，未替换。");
     else if (info.st_mtimespec.tv_sec*1000000000LL+info.st_mtimespec.tv_nsec > stamp) failure = L(@"目标账号里的这条会话比来源更新，未替换。");
+    // Changed after the list was read (an append can keep the time): what the user previewed no longer covers it.
+    else if (expected && ([expected[@"stamp"] longLongValue] != info.st_mtimespec.tv_sec*1000000000LL+info.st_mtimespec.tv_nsec || [expected[@"size"] longLongValue] != info.st_size))
+        failure = L(@"目标账号里的这条会话刚有变化，未替换。");
     if (!failure) {
         NSMutableDictionary *existing = nil, *fresh = [NSJSONSerialization JSONObjectWithData:record options:0 error:nil]; BOOL unsafe = NO;
         recordName = RecordForSession(records,session,&existing,&unsafe);
@@ -400,7 +409,7 @@ NSString *ReplaceSyncedSession(NSString *profile, NSString *organization, NSStri
         if (!failure) {
             transcriptTemporary = [@".claude-launcher-session-" stringByAppendingString:NSUUID.UUID.UUIDString];
             recordTemporary = [@".claude-launcher-session-" stringByAppendingString:NSUUID.UUID.UUIDString];
-            failure = WriteTemporary(folder,transcriptTemporary,transcript) ?: WriteTemporary(records,recordTemporary,recordBytes) ?: guard();
+            failure = WriteTemporary(folder,transcriptTemporary,transcript,stamp) ?: WriteTemporary(records,recordTemporary,recordBytes,0) ?: guard();
         }
     }
     if (!failure && (fstatat(folder,name.fileSystemRepresentation,&now,AT_SYMLINK_NOFOLLOW) != 0 || now.st_dev != info.st_dev || now.st_ino != info.st_ino || now.st_size != info.st_size ||

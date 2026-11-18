@@ -125,7 +125,7 @@ NSArray<NSDictionary *> *SessionSyncRows(NSString *configFolder, NSString *profi
         if (!S_ISDIR(directory.st_mode) || !S_ISREG(info.st_mode)) { skip(cli,S_ISLNK(directory.st_mode) || S_ISLNK(info.st_mode) ? @"link" : @"missing",project); continue; }
         if (info.st_size == 0) { skip(cli,@"empty",project); continue; }
         NSMutableDictionary *row = [@{@"path":path,@"id":cli,@"title":TailTitle(path) ?: L(@"未命名会话"),@"project":project,
-            @"modified":[NSDate dateWithTimeIntervalSince1970:info.st_mtimespec.tv_sec],@"stamp":@(info.st_mtimespec.tv_sec*1000000000LL+info.st_mtimespec.tv_nsec)} mutableCopy];
+            @"modified":[NSDate dateWithTimeIntervalSince1970:info.st_mtimespec.tv_sec],@"stamp":@(info.st_mtimespec.tv_sec*1000000000LL+info.st_mtimespec.tv_nsec),@"size":@(info.st_size)} mutableCopy];
         NSArray *at = where[cli];
         if (at) {
             NSDictionary *area = groups[at[0]] ?: (groups[at[0]] = SidebarGroupsRead(profile,at[0]));
@@ -247,7 +247,7 @@ static NSString *ToolNote(NSDictionary *block, NSString *rowCwd, NSString *root)
     return [NSString stringWithFormat:@"[历史工具请求：%@]",name];
 }
 // Reads one snapshot; a line without its newline is an in-progress write and is ignored.
-static NSString *ReadRows(NSString *path, NSMutableArray<NSMutableDictionary *> *rows, NSString * __strong *title, NSUInteger *sidechain, long long *stamp) {
+static NSString *ReadRows(NSString *path, NSMutableArray<NSMutableDictionary *> *rows, NSString * __strong *title, NSUInteger *sidechain, long long *stamp, long long *size) {
     struct stat before, after; int fd = OpenSource(path,&before);
     if (fd < 0) return L(@"无法安全打开来源会话文件。");
     if ((unsigned long long)before.st_size > MaxSourceBytes) { close(fd); return L(@"来源会话文件超过 512 MiB，未处理。"); }
@@ -255,7 +255,7 @@ static NSString *ReadRows(NSString *path, NSMutableArray<NSMutableDictionary *> 
     BOOL same = fstat(fd,&after) == 0 && after.st_size == before.st_size && after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec;
     close(fd);
     if (!same || data.length != (NSUInteger)before.st_size) return L(@"来源会话正在写入，请等它结束后重试。");
-    *stamp = before.st_mtimespec.tv_sec*1000000000LL+before.st_mtimespec.tv_nsec;
+    *stamp = before.st_mtimespec.tv_sec*1000000000LL+before.st_mtimespec.tv_nsec; *size = before.st_size;
     NSData *newline = [NSData dataWithBytes:"\n" length:1]; NSRange search = NSMakeRange(0,data.length);
     while (search.length) {
         NSRange end = [data rangeOfData:newline options:0 range:search]; if (end.location == NSNotFound) break;
@@ -308,8 +308,8 @@ static NSString *SessionCopyTitle(NSString *title, NSDate *date) {
     return [NSString stringWithFormat:L(@"%@（同步 %@）"),base,[format stringFromDate:date]];
 }
 NSDictionary *CleanSession(NSString *sourcePath, NSString *project, NSString *home, NSString *targetId, NSString *group) {
-    NSMutableArray<NSMutableDictionary *> *rows = [NSMutableArray array]; NSString *title = nil; NSUInteger sidechain = 0; long long stamp = 0;
-    NSString *failure = ReadRows(sourcePath,rows,&title,&sidechain,&stamp);
+    NSMutableArray<NSMutableDictionary *> *rows = [NSMutableArray array]; NSString *title = nil; NSUInteger sidechain = 0; long long stamp = 0, sourceSize = 0;
+    NSString *failure = ReadRows(sourcePath,rows,&title,&sidechain,&stamp,&sourceSize);
     if (failure) return @{@"error":failure};
     NSMutableDictionary *byId = [NSMutableDictionary dictionaryWithCapacity:rows.count]; NSMutableDictionary *leaf = nil;
     for (NSMutableDictionary *row in rows) {
@@ -419,26 +419,61 @@ NSDictionary *CleanSession(NSString *sourcePath, NSString *project, NSString *ho
     NSString *report = [NSString stringWithFormat:L(@"保留 %lu 条消息，%lu 条工具说明。\n丢弃：%lu 个工具结果、%lu 个思考块、%lu 张图片、%lu 行子代理记录、%lu 行非主链记录。\n替换：%lu 处邮箱／密钥／令牌，%lu 个项目外路径。"),
         (unsigned long)turns.count,(unsigned long)toolNotes,(unsigned long)toolResults,(unsigned long)thinking,(unsigned long)images,(unsigned long)sidechain,(unsigned long)(rows.count-chain.count),
         (unsigned long)counts[@"redacted"].unsignedIntegerValue,(unsigned long)counts[@"outsidePaths"].unsignedIntegerValue];
-    return @{@"sessionId":session,@"slug":slug,@"cwd":project,@"title":clean,@"jsonl":jsonl,@"record":record,@"preview":body,@"report":report,@"messages":@(turns.count),@"bytes":@(jsonl.length),@"images":@(images),@"stamp":@(stamp)};
+    return @{@"sessionId":session,@"slug":slug,@"cwd":project,@"title":clean,@"jsonl":jsonl,@"record":record,@"preview":body,@"report":report,@"messages":@(turns.count),@"bytes":@(jsonl.length),@"images":@(images),@"stamp":@(stamp),@"sourceSize":@(sourceSize)};
 }
 
-NSArray<NSDictionary *> *MergeLinkedSessions(NSArray<NSDictionary *> *sessions, NSArray<NSDictionary *> *links) {
+// An endpoint changed since its last sync reads as this revision: newer than any recorded one at the same time.
+static const long long EditedSinceSync = LLONG_MAX;
+NSArray<NSDictionary *> *MergeLinkedSessions(NSArray<NSDictionary *> *sessions, NSArray<NSDictionary *> *links, NSDictionary *baselines) {
     NSMutableDictionary *groups = [NSMutableDictionary dictionary], *merged = [NSMutableDictionary dictionary];
     for (NSUInteger i = 0; i < links.count; i++) for (NSString *account in links[i]) groups[[NSString stringWithFormat:@"%@:%@",account,links[i][account]]] = @(i);
-    NSMutableArray *rows = [NSMutableArray array];
+    // Within one modification time, the sync revision decides. Cleaned copies differ in size from their source, so each
+    // endpoint is compared only with its own size and time at its last sync; without a record it is revision 0 (legacy link).
+    NSMutableArray *candidates = [NSMutableArray arrayWithCapacity:sessions.count];
     for (NSDictionary *session in sessions) {
+        NSMutableDictionary *row = session.mutableCopy;
+        NSDictionary *saved = baselines[[NSString stringWithFormat:@"%@:%@",session[@"account"],session[@"id"]]];
+        row[@"revision"] = !saved ? @0 : [saved[@"stamp"] isEqual:session[@"stamp"]] && [saved[@"size"] isEqual:session[@"size"]] ? saved[@"revision"] : @(EditedSinceSync);
+        [candidates addObject:row];
+    }
+    [candidates sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"stamp" ascending:NO],[NSSortDescriptor sortDescriptorWithKey:@"revision" ascending:NO]]];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *session in candidates) {
         NSString *account = [session[@"account"] stringValue];
         NSNumber *group = groups[[NSString stringWithFormat:@"%@:%@",account,session[@"id"]]];
         // A link never spans projects: the target file is looked up under this project's folder.
         NSString *key = [NSString stringWithFormat:@"%@\n%@",session[@"project"][@"path"],group ?: [NSString stringWithFormat:@"%@:%@",account,session[@"id"]]];
         NSMutableDictionary *row = merged[key];
         if (!row) { row = session.mutableCopy; row[@"versions"] = [NSMutableDictionary dictionary]; merged[key] = row; [rows addObject:row]; }
-        NSMutableDictionary *version = [@{@"id":session[@"id"],@"stamp":session[@"stamp"]} mutableCopy];
+        // Two endpoints edited since the last sync at the same time: neither can be called newer, so both are kept.
+        else if ([row[@"stamp"] isEqual:session[@"stamp"]] && [session[@"revision"] longLongValue] == EditedSinceSync) row[@"conflict"] = @YES;
+        NSMutableDictionary *version = [@{@"id":session[@"id"],@"stamp":session[@"stamp"],@"revision":session[@"revision"]} mutableCopy];
+        version[@"size"] = session[@"size"];
         version[@"group"] = session[@"group"]; // In-memory context only; an ungrouped legacy copy may be the newest version.
         row[@"versions"][account] = version;
         if (group) row[@"linked"] = @YES;
     }
     return rows;
+}
+NSDictionary *SessionSyncBaselines(id stored) {
+    if (!stored) return @{};
+    if (![stored isKindOfClass:NSDictionary.class]) return nil;
+    NSRegularExpression *key = [NSRegularExpression regularExpressionWithPattern:@"^(?:[1-9]|10):[0-9A-Za-z-]{1,64}$" options:0 error:nil];
+    for (NSString *name in stored) {
+        NSDictionary *value = stored[name];
+        if (![name isKindOfClass:NSString.class] || ![key firstMatchInString:name options:0 range:NSMakeRange(0,name.length)] || ![value isKindOfClass:NSDictionary.class]) return nil;
+        for (NSString *field in @[@"stamp",@"size",@"revision"])
+            if (![value[field] isKindOfClass:NSNumber.class] || [value[field] longLongValue] <= 0 || [value[field] longLongValue] >= EditedSinceSync - 1) return nil;
+    }
+    return stored;
+}
+void SessionSyncRecordBaseline(NSMutableDictionary *baselines, NSDictionary *clean, NSInteger to) {
+    NSString *source = [NSString stringWithFormat:@"%@:%@",clean[@"from"],clean[@"fromId"]];
+    NSDictionary *saved = baselines[source];
+    // The same source snapshot synced again (to a third account) keeps its revision; anything else is the next one.
+    long long revision = [saved[@"stamp"] isEqual:clean[@"stamp"]] && [saved[@"size"] isEqual:clean[@"sourceSize"]] ? [saved[@"revision"] longLongValue] : [[baselines.allValues valueForKeyPath:@"@max.revision"] longLongValue] + 1;
+    baselines[source] = @{@"stamp":clean[@"stamp"],@"size":clean[@"sourceSize"],@"revision":@(revision)};
+    baselines[[NSString stringWithFormat:@"%ld:%@",(long)to,clean[@"sessionId"]]] = @{@"stamp":clean[@"stamp"],@"size":@([clean[@"jsonl"] length]),@"revision":@(revision)};
 }
 NSString *SessionLegacyTitleGroup(NSDictionary *row, NSArray<NSString *> *plainTitles) {
     NSString *key = [NSString stringWithFormat:@"%@:%@",row[@"account"],row[@"id"]];
@@ -454,8 +489,11 @@ NSString *SessionLegacyTitleGroup(NSDictionary *row, NSArray<NSString *> *plainT
     return group.length ? group : nil;
 }
 NSInteger SessionVersionAt(NSDictionary *row, NSInteger account) {
-    NSNumber *held = row[@"versions"][@(account).stringValue][@"stamp"];
-    return !held ? 0 : [held compare:row[@"stamp"]] == NSOrderedAscending ? 1 : 2;
+    if ([row[@"conflict"] boolValue]) return 3;
+    NSDictionary *held = row[@"versions"][@(account).stringValue];
+    if (!held) return 0;
+    NSComparisonResult time = [held[@"stamp"] compare:row[@"stamp"]];
+    return time == NSOrderedAscending || (time == NSOrderedSame && [held[@"revision"] longLongValue] < [row[@"revision"] longLongValue]) ? 1 : 2;
 }
 NSArray<NSDictionary *> *LinkSessions(NSArray<NSDictionary *> *links, NSInteger from, NSString *fromId, NSInteger to, NSString *toId) {
     NSString *source = @(from).stringValue, *target = @(to).stringValue;
@@ -512,8 +550,8 @@ static void TestSessionTitleMigration(NSString *root) {
     writeTitle(@"标题"); NSDictionary *a = CleanSession(source,project,root,nil,nil);
     writeTitle(@"【甲】标题（同步 11/16 10:00）"); NSDictionary *b = CleanSession(source,project,root,nil,nil);
     NSString *(^guard)(void) = ^NSString *{ return nil; };
-    NSCAssert(!PublishSyncedSession(profileA,nil,configA,a[@"slug"],a[@"sessionId"],a[@"jsonl"],a[@"record"],guard),@"publish original fixture");
-    NSCAssert(!PublishSyncedSession(profileB,nil,configB,b[@"slug"],b[@"sessionId"],b[@"jsonl"],b[@"record"],guard),@"publish legacy ungrouped fixture");
+    NSCAssert(!PublishSyncedSession(profileA,nil,configA,a[@"slug"],a[@"sessionId"],a[@"jsonl"],a[@"record"],0,guard),@"publish original fixture");
+    NSCAssert(!PublishSyncedSession(profileB,nil,configB,b[@"slug"],b[@"sessionId"],b[@"jsonl"],b[@"record"],0,guard),@"publish legacy ungrouped fixture");
     NSDictionary *prefs = @{@"preferences":@{@"epitaxyPrefs":@{@"dframe-group-scopes":@{scope:@{@"groups":@[@{@"id":@"cg-test",@"name":@"甲",@"mode":@"code"}],@"assignments":@{[@"code:local_" stringByAppendingString:a[@"sessionId"]]:@"cg-test"}}}}}};
     NSData *groupData = [NSJSONSerialization dataWithJSONObject:prefs options:0 error:nil];
     NSString *groupPath = [profileA stringByAppendingPathComponent:@"claude_desktop_config.json"];
@@ -525,7 +563,7 @@ static void TestSessionTitleMigration(NSString *root) {
     NSCAssert([rowA[@"group"] isEqual:@"甲"] && !rowB[@"group"],@"only original is grouped");
     rowA[@"account"] = @1; rowB[@"account"] = @2;
     NSArray *links = LinkSessions(@[],1,a[@"sessionId"],2,b[@"sessionId"]);
-    NSDictionary *merged = MergeLinkedSessions(@[rowB,rowA],links).firstObject;
+    NSDictionary *merged = MergeLinkedSessions(@[rowB,rowA],links,nil).firstObject;
     NSCAssert(!merged[@"group"] && [SessionLegacyTitleGroup(merged,@[]) isEqual:@"甲"],@"linked group is migration context only, not a fabricated source sidebar group");
     NSCAssert(!SessionLegacyTitleGroup(merged,@[[NSString stringWithFormat:@"2:%@",b[@"sessionId"]]]) && [SessionLegacyTitleGroup(merged,@[[NSString stringWithFormat:@"1:%@",b[@"sessionId"]]]) isEqual:@"甲"],@"new-copy markers are account-specific");
     NSMutableDictionary *conflict = merged.mutableCopy;
@@ -535,12 +573,142 @@ static void TestSessionTitleMigration(NSString *root) {
     NSCAssert([SessionLegacyTitleGroup(conflict,@[]) isEqual:@"乙"],@"an actual source group takes priority over linked context");
     NSDictionary *back = CleanSession(merged[@"path"],project,root,merged[@"versions"][@"1"][@"id"],SessionLegacyTitleGroup(merged,@[]));
     NSURL *(^trash)(NSURL *) = ^NSURL *(NSURL *path) { NSURL *to = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"title-trashed.jsonl"]]; return [fm moveItemAtURL:path toURL:to error:nil] ? to : nil; };
-    NSCAssert(!ReplaceSyncedSession(profileA,nil,configA,back[@"slug"],back[@"sessionId"],back[@"jsonl"],back[@"record"],[back[@"stamp"] longLongValue],trash,guard),@"legacy return replacement");
+    NSCAssert(!ReplaceSyncedSession(profileA,nil,configA,back[@"slug"],back[@"sessionId"],back[@"jsonl"],back[@"record"],[back[@"stamp"] longLongValue],nil,trash,guard),@"legacy return replacement");
     NSDictionary *after = SessionSyncRows(configA,profileA,projects,nil).firstObject;
     NSString *recordPath = [[[profileA stringByAppendingPathComponent:@"claude-code-sessions"] stringByAppendingPathComponent:scope] stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",a[@"sessionId"]]];
     NSDictionary *record = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:recordPath] options:0 error:nil];
     NSCAssert([after[@"title"] hasPrefix:@"标题（同步 "] && [after[@"title"] isEqual:record[@"title"]] && [after[@"group"] isEqual:@"甲"] && [[NSData dataWithContentsOfFile:groupPath] isEqual:groupData],@"replacement removes old prefix from transcript and record, leaves sidebar data unchanged");
     puts("PASS: title migration preserves original and blank-base titles across Chinese/English round trips; linked ungrouped legacy replacement updates JSONL and record without changing groups");
+}
+
+// Round trips through the real list, clean, publish/replace and baseline code, with preferences reloaded from disk each time.
+// Only throwaway profiles under root; appends keep the modification time, the case plain time comparison missed.
+static void TestSessionRoundTrip(NSString *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *project = [[root stringByAppendingPathComponent:@"round-project"] stringByResolvingSymlinksInPath];
+    NSCAssert([fm createDirectoryAtPath:project withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil],@"round project");
+    project = [project stringByResolvingSymlinksInPath];
+    NSString *slug = SessionProjectSlug(project), *scope = [NSString pathWithComponents:@[NSUUID.UUID.UUIDString,NSUUID.UUID.UUIDString]];
+    NSMutableArray<NSString *> *profiles = [NSMutableArray array], *configs = [NSMutableArray array];
+    for (NSString *name in @[@"round-A",@"round-B",@"round-C"]) {
+        NSString *profile = [root stringByAppendingPathComponent:name], *config = [profile stringByAppendingPathComponent:@"ClaudeCodeConfig"];
+        NSCAssert([fm createDirectoryAtPath:[[profile stringByAppendingPathComponent:@"claude-code-sessions"] stringByAppendingPathComponent:scope] withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil] &&
+            [fm createDirectoryAtPath:[[config stringByAppendingPathComponent:@"projects"] stringByAppendingPathComponent:slug] withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil],@"round fixture directories");
+        [profiles addObject:profile]; [configs addObject:config];
+    }
+    NSString *(^pathFor)(NSInteger, NSString *) = ^NSString *(NSInteger account, NSString *session) {
+        return [[[configs[account-1] stringByAppendingPathComponent:@"projects"] stringByAppendingPathComponent:slug] stringByAppendingPathComponent:[session stringByAppendingString:@".jsonl"]];
+    };
+    long long (^mtime)(NSString *) = ^long long(NSString *path) { struct stat info; return stat(path.fileSystemRepresentation,&info) == 0 ? info.st_mtimespec.tv_sec*1000000000LL+info.st_mtimespec.tv_nsec : 0; };
+    // A user turn and its answer, appended after the last message; keep: put the modification time back afterwards.
+    void (^append)(NSString *, NSString *, BOOL) = ^(NSString *path, NSString *text, BOOL keep) {
+        long long before = mtime(path); NSString *parent = nil;
+        for (NSString *line in [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
+            NSDictionary *row = line.length ? [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+            if ([row[@"uuid"] isKindOfClass:NSString.class]) parent = row[@"uuid"];
+        }
+        NSString *question = NSUUID.UUID.UUIDString, *answer = NSUUID.UUID.UUIDString; NSMutableData *data = [NSMutableData data];
+        for (NSDictionary *row in @[@{@"type":@"user",@"uuid":question,@"parentUuid":parent ?: NSNull.null,@"cwd":project,@"message":@{@"role":@"user",@"content":text}},
+                                    @{@"type":@"assistant",@"uuid":answer,@"parentUuid":question,@"cwd":project,@"message":@{@"role":@"assistant",@"content":@[@{@"type":@"text",@"text":[@"reply to " stringByAppendingString:text]}]}}]) {
+            [data appendData:[NSJSONSerialization dataWithJSONObject:row options:0 error:nil]]; [data appendBytes:"\n" length:1];
+        }
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path]; [handle seekToEndOfFile]; [handle writeData:data]; [handle closeFile];
+        if (keep) SetSyncedSessionDate([[path stringByDeletingLastPathComponent] stringByDeletingLastPathComponent].stringByDeletingLastPathComponent,slug,path.lastPathComponent.stringByDeletingPathExtension,before);
+        NSCAssert(!keep || mtime(path) == before,@"fixture keeps the modification time");
+    };
+    // The launcher's preferences stand in a plist on disk, re-read for every list, like a fresh window.
+    NSString *preferences = [root stringByAppendingPathComponent:@"round-preferences.plist"];
+    NSDictionary *(^loadPreferences)(void) = ^NSDictionary *{ return [NSDictionary dictionaryWithContentsOfFile:preferences] ?: @{}; };
+    void (^savePreferences)(NSDictionary *) = ^(NSDictionary *value) { NSCAssert([value writeToFile:preferences atomically:YES],@"save preferences"); };
+    NSArray *projects = @[@{@"path":project,@"name":@"round"}];
+    NSArray<NSDictionary *> *(^scan)(void) = ^NSArray<NSDictionary *> *{
+        NSMutableArray *sessions = [NSMutableArray array];
+        for (NSInteger n = 1; n <= 3; n++) for (NSDictionary *row in SessionSyncRows(configs[n-1],profiles[n-1],projects,nil)) { NSMutableDictionary *copy = row.mutableCopy; copy[@"account"] = @(n); [sessions addObject:copy]; }
+        NSDictionary *saved = loadPreferences();
+        return MergeLinkedSessions(sessions,saved[@"sessionSyncLinks"],SessionSyncBaselines(saved[@"sessionSyncBaselines"]));
+    };
+    NSString *(^safe)(void) = ^NSString *{ return nil; };
+    NSString *bin = [root stringByAppendingPathComponent:@"round-bin"];
+    NSCAssert([fm createDirectoryAtPath:bin withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil],@"round bin");
+    NSURL *(^trash)(NSURL *) = ^NSURL *(NSURL *path) { NSURL *to = [NSURL fileURLWithPath:[bin stringByAppendingPathComponent:NSUUID.UUID.UUIDString]]; return [fm moveItemAtURL:path toURL:to error:nil] ? to : nil; };
+    // The main window's write step: preview copy, publish or replace against what the list showed, then link and baseline.
+    NSString *(^sync)(NSDictionary *, NSInteger) = ^NSString *(NSDictionary *row, NSInteger to) {
+        NSDictionary *held = row[@"versions"][@(to).stringValue];
+        NSMutableDictionary *clean = [CleanSession(row[@"path"],project,root,held[@"id"],nil) mutableCopy];
+        if (clean[@"error"]) return clean[@"error"];
+        clean[@"from"] = row[@"account"]; clean[@"fromId"] = row[@"id"];
+        NSString *failure = held ? ReplaceSyncedSession(profiles[to-1],nil,configs[to-1],clean[@"slug"],clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],[clean[@"stamp"] longLongValue],held,trash,safe)
+                                 : PublishSyncedSession(profiles[to-1],nil,configs[to-1],clean[@"slug"],clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],[clean[@"stamp"] longLongValue],safe);
+        if (failure) return failure;
+        NSCAssert(mtime(pathFor(to,clean[@"sessionId"])) == [clean[@"stamp"] longLongValue],@"the copy appears with the source's time");
+        NSMutableDictionary *saved = loadPreferences().mutableCopy;
+        NSMutableDictionary *baselines = [SessionSyncBaselines(saved[@"sessionSyncBaselines"]) mutableCopy];
+        saved[@"sessionSyncLinks"] = LinkSessions(saved[@"sessionSyncLinks"] ?: @[],[row[@"account"] integerValue],row[@"id"],to,clean[@"sessionId"]);
+        if (baselines) { SessionSyncRecordBaseline(baselines,clean,to); saved[@"sessionSyncBaselines"] = baselines; }
+        savePreferences(saved);
+        return nil;
+    };
+    NSDictionary *(^only)(void) = ^NSDictionary *{ NSArray *rows = scan(); NSCAssert(rows.count == 1,@"one merged row: %@",rows); return rows[0]; };
+    // Account 01 starts the conversation; its own official record lists it.
+    NSString *first = NSUUID.UUID.UUIDString.lowercaseString, *path1 = pathFor(1,first);
+    NSCAssert([NSData.data writeToFile:path1 atomically:NO],@"source transcript"); append(path1,@"round 0",NO);
+    NSDictionary *seed = CleanSession(path1,project,root,first,nil);
+    NSCAssert(([seed[@"record"] writeToFile:[[[profiles[0] stringByAppendingPathComponent:@"claude-code-sessions"] stringByAppendingPathComponent:scope] stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",first]] atomically:NO]),@"source record");
+    SetSyncedSessionDate(configs[0],slug,first,1800000000000000000LL);
+    NSDictionary *row = only();
+    NSCAssert([row[@"account"] isEqual:@1] && SessionVersionAt(row,2) == 0,@"round 0: only the source holds it");
+    NSCAssert(!sync(row,2),@"round 0 publish");
+    row = only(); NSString *second = row[@"versions"][@"2"][@"id"];
+    NSCAssert(SessionVersionAt(row,1) == 2 && SessionVersionAt(row,2) == 2 && [[NSString stringWithContentsOfFile:pathFor(2,second) encoding:NSUTF8StringEncoding error:nil] containsString:@"round 0"],@"round 0: both current");
+    // Round 1 moves time forward; every later round keeps it, so only size and revision tell the versions apart.
+    for (NSInteger round = 1; round <= 5; round++) {
+        NSInteger from = round % 2 ? 2 : 1, to = 3 - from; NSString *text = [NSString stringWithFormat:@"round %ld",(long)round];
+        NSString *path = from == 1 ? path1 : pathFor(2,second);
+        if (round == 1) { append(path,text,NO); SetSyncedSessionDate(configs[1],slug,second,1800000060000000000LL); }
+        else append(path,text,YES);
+        row = only();
+        NSCAssert([row[@"account"] integerValue] == from && SessionVersionAt(row,to) == 1 && SessionVersionAt(row,from) == 2 && ![row[@"conflict"] boolValue],@"%@: the appended side is the source and the other is offered an update: %@",text,row);
+        NSCAssert(!sync(row,to),@"%@ write",text);
+        if (round == 2) NSCAssert(!sync(row,3),@"round 2 also reaches a third account");
+        row = only();
+        NSCAssert(SessionVersionAt(row,1) == 2 && SessionVersionAt(row,2) == 2 && (round < 2 || SessionVersionAt(row,3) == (round == 2 ? 2 : 1)),@"%@: both endpoints current after reload; the third account is current only right after its own sync",text);
+        NSString *written = [NSString stringWithContentsOfFile:to == 1 ? path1 : pathFor(2,second) encoding:NSUTF8StringEncoding error:nil];
+        for (NSInteger earlier = 0; earlier <= round; earlier++) NSCAssert(([written containsString:[NSString stringWithFormat:@"round %ld",(long)earlier]]),@"%@: target transcript holds every turn",text);
+    }
+    NSCAssert(mtime(path1) == 1800000060000000000LL && mtime(pathFor(2,second)) == mtime(path1),@"all later rounds shared one modification time");
+    // Both sides edited at the same time: no winner, nothing offered, both files stay.
+    NSDictionary *before = only()[@"versions"][@"2"];
+    append(path1,@"edit on A",YES); append(pathFor(2,second),@"edit on B",YES);
+    row = only();
+    NSCAssert([row[@"conflict"] boolValue] && SessionVersionAt(row,1) == 3 && SessionVersionAt(row,2) == 3 && SessionVersionAt(row,3) == 3,@"same-time edits on two sides are a conflict");
+    // The target changed after the preview (here: after the list was read): replacement stops and the target keeps its bytes.
+    NSData *kept = [NSData dataWithContentsOfFile:pathFor(2,second)]; NSUInteger trashed = [fm contentsOfDirectoryAtPath:bin error:nil].count;
+    NSDictionary *late = CleanSession(path1,project,root,second,nil);
+    NSString *refused = ReplaceSyncedSession(profiles[1],nil,configs[1],late[@"slug"],late[@"sessionId"],late[@"jsonl"],late[@"record"],[late[@"stamp"] longLongValue],before,trash,safe);
+    NSCAssert([refused isEqual:L(@"目标账号里的这条会话刚有变化，未替换。")] && [[NSData dataWithContentsOfFile:pathFor(2,second)] isEqual:kept] && [fm contentsOfDirectoryAtPath:bin error:nil].count == trashed,@"a target changed after the preview is kept: %@",refused);
+    // A legacy link (no baselines) still compares times, and gains baselines with its next successful sync.
+    NSString *legacy = NSUUID.UUID.UUIDString.lowercaseString, *legacyPath = pathFor(1,legacy);
+    NSCAssert([NSData.data writeToFile:legacyPath atomically:NO],@"legacy transcript"); append(legacyPath,@"legacy 0",NO);
+    NSDictionary *legacySeed = CleanSession(legacyPath,project,root,legacy,nil);
+    NSCAssert(([legacySeed[@"record"] writeToFile:[[[profiles[0] stringByAppendingPathComponent:@"claude-code-sessions"] stringByAppendingPathComponent:scope] stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",legacy]] atomically:NO]),@"legacy record");
+    NSDictionary *legacyCopy = CleanSession(legacyPath,project,root,nil,nil);
+    NSCAssert(!PublishSyncedSession(profiles[1],nil,configs[1],legacyCopy[@"slug"],legacyCopy[@"sessionId"],legacyCopy[@"jsonl"],legacyCopy[@"record"],[legacyCopy[@"stamp"] longLongValue],safe),@"legacy copy");
+    NSMutableDictionary *saved = loadPreferences().mutableCopy;
+    saved[@"sessionSyncLinks"] = LinkSessions(saved[@"sessionSyncLinks"],1,legacy,2,legacyCopy[@"sessionId"]); savePreferences(saved);
+    NSDictionary *(^legacyRow)(void) = ^NSDictionary *{ for (NSDictionary *r in scan()) if (r[@"versions"][@"1"] && [r[@"versions"][@"1"][@"id"] isEqual:legacy]) return r; return nil; };
+    row = legacyRow();
+    NSCAssert(![loadPreferences()[@"sessionSyncBaselines"] objectForKey:[@"1:" stringByAppendingString:legacy]] && SessionVersionAt(row,2) == 2 && [row[@"revision"] isEqual:@0],@"legacy link without baselines reads by time");
+    append(legacyPath,@"legacy 1",NO); SetSyncedSessionDate(configs[0],slug,legacy,[legacyCopy[@"stamp"] longLongValue]+1000);
+    row = legacyRow(); NSCAssert([row[@"account"] isEqual:@1] && SessionVersionAt(row,2) == 1,@"legacy link: a later time is still an update");
+    NSCAssert(!sync(row,2),@"legacy link sync");
+    NSDictionary *upgraded = loadPreferences()[@"sessionSyncBaselines"];
+    NSCAssert(upgraded[[@"1:" stringByAppendingString:legacy]] && upgraded[[@"2:" stringByAppendingString:legacyCopy[@"sessionId"]]],@"legacy link gains baselines after its next sync");
+    append(pathFor(2,legacyCopy[@"sessionId"]),@"legacy 2",YES);
+    row = legacyRow(); NSCAssert([row[@"account"] isEqual:@2] && SessionVersionAt(row,1) == 1,@"upgraded link notices a same-time append");
+    // Unrecognized stored baselines are ignored (times decide) and left untouched.
+    NSCAssert(SessionSyncBaselines(nil).count == 0 && !SessionSyncBaselines(@[]) && !SessionSyncBaselines(@{@"1:a":@{@"stamp":@1,@"size":@1}}) && !SessionSyncBaselines(@{@"x":@{@"stamp":@1,@"size":@1,@"revision":@1}}) &&
+              SessionSyncBaselines(@{@"10:a-b":@{@"stamp":@1,@"size":@1,@"revision":@1}}).count == 1,@"baseline validation");
+    puts("PASS: session round trips A->B->A x5 with unchanged times stay detectable after reloads; third account stays older; same-time edits conflict; a target changed after preview is kept; legacy links upgrade");
 }
 
 void TestSessionSync(void) {
@@ -625,18 +793,18 @@ void TestSessionSync(void) {
         NSString *targetFile = [targetFolder stringByAppendingPathComponent:[clean[@"sessionId"] stringByAppendingString:@".jsonl"]];
         NSString *recordFile = [records stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",clean[@"sessionId"]]];
         NSString *(^safe)(void) = ^NSString *{ return nil; };
-        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],^NSString *{ return @"running"; }) != nil && ![fm fileExistsAtPath:targetFile],@"running target refused");
+        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],0,^NSString *{ return @"running"; }) != nil && ![fm fileExistsAtPath:targetFile],@"running target refused");
         __block NSUInteger calls = 0;
-        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],^NSString *{ return ++calls >= 2 ? @"started" : nil; }) != nil,@"late guard failure refused");
+        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],0,^NSString *{ return ++calls >= 2 ? @"started" : nil; }) != nil,@"late guard failure refused");
         NSCAssert(![fm fileExistsAtPath:targetFile] && ![fm fileExistsAtPath:recordFile],@"failure leaves neither file");
-        NSCAssert(!PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],safe),@"publish succeeds");
+        NSCAssert(!PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],0,safe),@"publish succeeds");
         NSCAssert([[NSData dataWithContentsOfFile:targetFile] isEqual:clean[@"jsonl"]] && [[NSData dataWithContentsOfFile:recordFile] isEqual:clean[@"record"]],@"exact bytes published");
         for (NSString *path in @[targetFile,recordFile]) { struct stat info; NSCAssert(lstat(path.fileSystemRepresentation,&info) == 0 && (info.st_mode & 0777) == 0600,@"private files"); }
-        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],[@"other" dataUsingEncoding:NSUTF8StringEncoding],clean[@"record"],safe) != nil && [[NSData dataWithContentsOfFile:targetFile] isEqual:clean[@"jsonl"]],@"never overwrites");
+        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",clean[@"sessionId"],[@"other" dataUsingEncoding:NSUTF8StringEncoding],clean[@"record"],0,safe) != nil && [[NSData dataWithContentsOfFile:targetFile] isEqual:clean[@"jsonl"]],@"never overwrites");
         NSCAssert([fm contentsOfDirectoryAtPath:targetFolder error:nil].count == 1 && [fm contentsOfDirectoryAtPath:records error:nil].count == 1,@"no temporary files left");
         NSString *second = [[profile stringByAppendingPathComponent:@"claude-code-sessions"] stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         [fm createDirectoryAtPath:second withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil];
-        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",NSUUID.UUID.UUIDString.lowercaseString,clean[@"jsonl"],clean[@"record"],safe) != nil,@"ambiguous account location refused");
+        NSCAssert(PublishSyncedSession(profile,nil,config,@"-new-project-slug",NSUUID.UUID.UUIDString.lowercaseString,clean[@"jsonl"],clean[@"record"],0,safe) != nil,@"ambiguous account location refused");
         NSCAssert(SessionIsSyncCopy(SessionCopyTitle(@"甲",fixed)) && SessionIsSyncCopy(@"甲（副本 10/26 12:00）") && !SessionIsSyncCopy(@"甲") && !SessionIsSyncCopy(@"同步 10/26 12:00"),@"copies recognised by their suffix only");
         NSCAssert(!SyncTargetReady(profile) && SyncTargetReady(home) == NO,@"ambiguous or missing location is not ready");
         // Several sign-ins: only the current organization's own folder qualifies, and only then is the organization read.
@@ -644,13 +812,13 @@ void TestSessionSync(void) {
         __block NSUInteger reads = 0; __block NSString *organization = current;
         NSString *(^reader)(NSString **) = ^NSString *(NSString **why) { reads++; if (!organization) *why = @"组织密钥不可用"; return organization; };
         NSCAssert(ResolveSyncTarget(profile,reader,&picked,&problem) && [picked isEqual:current] && reads == 1,@"current organization picks its folder");
-        NSCAssert(!PublishSyncedSession(profile,picked,config,@"-new-project-slug",extra,clean[@"jsonl"],clean[@"record"],safe),@"publish into the picked folder");
+        NSCAssert(!PublishSyncedSession(profile,picked,config,@"-new-project-slug",extra,clean[@"jsonl"],clean[@"record"],0,safe),@"publish into the picked folder");
         NSString *extraRecord = [records stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",extra]], *extraFile = [targetFolder stringByAppendingPathComponent:[extra stringByAppendingString:@".jsonl"]];
         NSCAssert([fm fileExistsAtPath:extraRecord] && [fm fileExistsAtPath:extraFile],@"both files published");
         [fm removeItemAtPath:extraRecord error:nil]; [fm removeItemAtPath:extraFile error:nil];
         organization = NSUUID.UUID.UUIDString;
         NSCAssert(!ResolveSyncTarget(profile,reader,&picked,&problem) && !picked && problem,@"organization without a folder refused");
-        NSCAssert(PublishSyncedSession(profile,organization,config,@"-new-project-slug",extra,clean[@"jsonl"],clean[@"record"],safe) != nil && ![fm fileExistsAtPath:extraFile],@"publish refused for an organization without a folder");
+        NSCAssert(PublishSyncedSession(profile,organization,config,@"-new-project-slug",extra,clean[@"jsonl"],clean[@"record"],0,safe) != nil && ![fm fileExistsAtPath:extraFile],@"publish refused for an organization without a folder");
         organization = nil;
         NSCAssert(!ResolveSyncTarget(profile,reader,&picked,&problem) && !picked,@"unreadable organization refused");
         organization = current;
@@ -674,13 +842,13 @@ void TestSessionSync(void) {
         NSURL *(^toBin)(NSURL *) = ^NSURL *(NSURL *path) { NSURL *to = [NSURL fileURLWithPath:[bin stringByAppendingPathComponent:path.lastPathComponent]]; return [fm moveItemAtURL:path toURL:to error:nil] ? to : nil; };
         long long older = 1000000000LL*1000000000LL;
         NSString *configSlug = slug;
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],older,toBin,safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"newer target is not replaced");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],older,nil,toBin,safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"newer target is not replaced");
         long long later = ((long long)NSDate.date.timeIntervalSince1970+3600)*1000000000LL+7;
         // A record already under the target's name but for another session is kept; a linked record is refused too.
         NSString *foreign = [records stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",keep]];
         NSData *foreignBytes = [@"{\"sessionId\":\"local_x\",\"cliSessionId\":\"other\"}" dataUsingEncoding:NSUTF8StringEncoding];
         [fm removeItemAtPath:officialRecord error:nil]; [foreignBytes writeToFile:foreign atomically:NO];
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,toBin,safe) != nil && [[NSData dataWithContentsOfFile:foreign] isEqual:foreignBytes] && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"another session's record is not overwritten");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,safe) != nil && [[NSData dataWithContentsOfFile:foreign] isEqual:foreignBytes] && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"another session's record is not overwritten");
         [fm removeItemAtPath:foreign error:nil];
         [[NSString stringWithFormat:@"{\"sessionId\":\"local_other\",\"cliSessionId\":\"%@\",\"cwd\":\"/p\",\"originCwd\":\"/p\",\"title\":\"旧\",\"model\":\"TARGETMODEL\",\"isArchived\":false}",keep] writeToFile:officialRecord atomically:NO encoding:NSUTF8StringEncoding error:nil];
         NSString *linkedRecord = [records stringByAppendingPathComponent:@"local_hardlink.json"], *elsewhere = [root stringByAppendingPathComponent:@"elsewhere.json"];
@@ -688,19 +856,19 @@ void TestSessionSync(void) {
         NSData *officialBytes = [NSData dataWithContentsOfFile:officialRecord]; [fm removeItemAtPath:officialRecord error:nil];
         [officialBytes writeToFile:elsewhere atomically:NO];
         NSCAssert(link(elsewhere.fileSystemRepresentation,linkedRecord.fileSystemRepresentation) == 0,@"fixture hard link");
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,toBin,safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes] && [[NSData dataWithContentsOfFile:elsewhere] isEqual:officialBytes],@"hard-linked record is refused");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes] && [[NSData dataWithContentsOfFile:elsewhere] isEqual:officialBytes],@"hard-linked record is refused");
         [fm removeItemAtPath:linkedRecord error:nil]; [officialBytes writeToFile:officialRecord atomically:NO];
         // The target changing after the first check is noticed before anything moves.
         __block NSUInteger checks = 0;
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,toBin,^NSString *{ if (++checks == 2) [[@"newer\n" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:keepFile atomically:NO]; return nil; }) != nil && [[NSString stringWithContentsOfFile:keepFile encoding:NSUTF8StringEncoding error:nil] isEqual:@"newer\n"],@"a target changed meanwhile is kept");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,^NSString *{ if (++checks == 2) [[@"newer\n" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:keepFile atomically:NO]; return nil; }) != nil && [[NSString stringWithContentsOfFile:keepFile encoding:NSUTF8StringEncoding error:nil] isEqual:@"newer\n"],@"a target changed meanwhile is kept");
         [oldBytes writeToFile:keepFile atomically:NO];
         // A failed publish puts the old version back.
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,^NSURL *(NSURL *path) { NSURL *to = toBin(path); [oldBytes writeToFile:keepFile atomically:NO]; return to; },safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"publish conflict is reported");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,^NSURL *(NSURL *path) { NSURL *to = toBin(path); [oldBytes writeToFile:keepFile atomically:NO]; return to; },safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"publish conflict is reported");
         [fm removeItemAtPath:[bin stringByAppendingPathComponent:keepFile.lastPathComponent] error:nil];
         [[NSString stringWithFormat:@"{\"sessionId\":\"local_other\",\"cliSessionId\":\"%@\",\"cwd\":\"/p\",\"originCwd\":\"/p\",\"title\":\"旧\",\"model\":\"TARGETMODEL\",\"isArchived\":false}",keep] writeToFile:officialRecord atomically:NO encoding:NSUTF8StringEncoding error:nil];
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,^NSURL *(NSURL *path) { return nil; },safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"failed trash leaves the old version");
-        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,toBin,^NSString *{ return @"running"; }) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"running target is not replaced");
-        NSCAssert(!ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,toBin,safe),@"replace succeeds");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,^NSURL *(NSURL *path) { return nil; },safe) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"failed trash leaves the old version");
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,^NSString *{ return @"running"; }) != nil && [[NSData dataWithContentsOfFile:keepFile] isEqual:oldBytes],@"running target is not replaced");
+        NSCAssert(!ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,safe),@"replace succeeds");
         NSCAssert([[NSData dataWithContentsOfFile:keepFile] isEqual:refreshed[@"jsonl"]] && [[NSData dataWithContentsOfFile:[bin stringByAppendingPathComponent:keepFile.lastPathComponent]] isEqual:oldBytes],@"new version in place, old one recoverable");
         NSString *recordText = [NSString stringWithContentsOfFile:officialRecord encoding:NSUTF8StringEncoding error:nil];
         NSDictionary *merged = [NSJSONSerialization JSONObjectWithData:[recordText dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
@@ -857,7 +1025,7 @@ void TestSessionSync(void) {
         NSCAssert([pick[@"group"] isEqual:@"乙"] && [pick[@"title"] isEqual:@"源标题"],@"picked row carries its group");
         NSDictionary *copy = CleanSession(pick[@"path"],pick[@"project"][@"path"],home,nil,pick[@"group"]);
         NSCAssert(!copy[@"error"] && [copy[@"title"] hasPrefix:@"源标题（同步 "],@"worktree session cleans into its project: %@",copy[@"error"]);
-        NSString *published = PublishSyncedSession(target,nil,targetConfig,copy[@"slug"],copy[@"sessionId"],copy[@"jsonl"],copy[@"record"],safe);
+        NSString *published = PublishSyncedSession(target,nil,targetConfig,copy[@"slug"],copy[@"sessionId"],copy[@"jsonl"],copy[@"record"],0,safe);
         NSCAssert(!published,@"publish into target: %@",published);
         NSString *sidebar = SyncedSidebarId(target,nil,copy[@"sessionId"]);
         NSCAssert([sidebar isEqual:[@"local_" stringByAppendingString:copy[@"sessionId"]]],@"new copy's sidebar ID");
@@ -875,7 +1043,7 @@ void TestSessionSync(void) {
         NSCAssert([officialText hasPrefix:@"{\"sessionId\":\"local_Official-9\",\"cliSessionId\""] && [officialText writeToFile:[targetRecords stringByAppendingPathComponent:@"local_official-9.json"] atomically:NO encoding:NSUTF8StringEncoding error:nil],@"official record fixture");
         NSDictionary *again = CleanSession(pick[@"path"],outer,home,copy[@"sessionId"],pick[@"group"]);
         long long future = ((long long)NSDate.date.timeIntervalSince1970+7200)*1000000000LL;
-        NSString *replacedFailure = ReplaceSyncedSession(target,nil,targetConfig,again[@"slug"],again[@"sessionId"],again[@"jsonl"],again[@"record"],future,^NSURL *(NSURL *path) { NSURL *to = [NSURL fileURLWithPath:[listing stringByAppendingPathComponent:@"trashed.jsonl"]]; return [fm moveItemAtURL:path toURL:to error:nil] ? to : nil; },safe);
+        NSString *replacedFailure = ReplaceSyncedSession(target,nil,targetConfig,again[@"slug"],again[@"sessionId"],again[@"jsonl"],again[@"record"],future,nil,^NSURL *(NSURL *path) { NSURL *to = [NSURL fileURLWithPath:[listing stringByAppendingPathComponent:@"trashed.jsonl"]]; return [fm moveItemAtURL:path toURL:to error:nil] ? to : nil; },safe);
         NSCAssert(!replacedFailure,@"replace in target: %@",replacedFailure);
         NSString *replacedId = SyncedSidebarId(target,nil,copy[@"sessionId"]);
         NSCAssert([replacedId isEqual:@"local_Official-9"],@"replaced copy reports the official sidebar ID");
@@ -889,10 +1057,11 @@ void TestSessionSync(void) {
         NSArray *links = LinkSessions(LinkSessions(@[],1,@"a",2,@"b"),2,@"b",3,@"c");
         NSCAssert(links.count == 1 && [links[0] isEqual:(@{@"1":@"a",@"2":@"b",@"3":@"c"})],@"links chain into one group");
         NSCAssert(LinkSessions(links,4,@"x",5,@"y").count == 2,@"unrelated pair is its own group");
-        NSArray *rows = MergeLinkedSessions(@[@{@"account":@2,@"id":@"b",@"stamp":d2,@"project":p},@{@"account":@1,@"id":@"a",@"stamp":d1,@"project":p},@{@"account":@1,@"id":@"z",@"stamp":d1,@"project":p},@{@"account":@3,@"id":@"c",@"stamp":d1,@"project":q}],links);
+        NSArray *rows = MergeLinkedSessions(@[@{@"account":@2,@"id":@"b",@"stamp":d2,@"project":p},@{@"account":@1,@"id":@"a",@"stamp":d1,@"project":p},@{@"account":@1,@"id":@"z",@"stamp":d1,@"project":p},@{@"account":@3,@"id":@"c",@"stamp":d1,@"project":q}],links,nil);
         NSCAssert(rows.count == 3 && [rows[0][@"id"] isEqual:@"b"] && [rows[0][@"versions"][@"1"][@"id"] isEqual:@"a"] && [rows[0][@"versions"] count] == 2 && [rows[1][@"id"] isEqual:@"z"] && [rows[2][@"versions"] count] == 1 && [rows[0][@"linked"] boolValue] && ![rows[1][@"linked"] boolValue] && [rows[2][@"linked"] boolValue],@"newest version represents a group, per project");
         NSCAssert(SessionVersionAt(rows[0],2) == 2 && SessionVersionAt(rows[0],1) == 1 && SessionVersionAt(rows[0],3) == 0 && SessionVersionAt(rows[1],1) == 2,@"each account's version of a merged row");
         TestSessionTitleMigration(root);
+        TestSessionRoundTrip(root);
         puts("PASS: session sync lists unarchived records by deepest project with sidebar groups, rebuilds from a whitelist, publishes without overwriting, replaces linked copies recoverably; grouping instruction, link round trip and sidebar ID read back");
     } @finally { [fm removeItemAtPath:root error:nil]; }
 }

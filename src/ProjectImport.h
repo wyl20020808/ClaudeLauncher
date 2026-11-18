@@ -8,16 +8,18 @@ NSArray *PrepareProjectImport(ProjectStore *store, NSArray<NSString *> *paths, N
 void TestProjectImport(void);
 
 // Publishes a cleaned session: transcript first, then the record that points at it. Never overwrites; a failed
-// record removes only the transcript created here. guard is checked before each publication. Returns nil on success.
+// record removes only the transcript created here. guard is checked before each publication. The transcript carries stamp
+// (nanoseconds; 0 keeps the write time) before it appears. Returns nil on success.
 BOOL SessionRecordFormatKnown(NSString *directory);
 NSString *PublishSyncedSession(NSString *profile, NSString *organization, NSString *configFolder, NSString *slug, NSString *session,
-    NSData *transcript, NSData *record, NSString *(^guard)(void));
+    NSData *transcript, NSData *record, long long stamp, NSString *(^guard)(void));
 // Replaces a linked session's transcript with a newer version. The old transcript goes through trash (nil: the Trash) and is put
 // back if the new one cannot be published. The target's own record keeps its fields; only title and lastActivityAt change, or
-// record is added when it has none. Refused when the target's file is newer than stamp (nanoseconds) or changes meanwhile. Returns nil on success.
+// record is added when it has none. Refused when the target's file is newer than stamp (nanoseconds), differs from expected {stamp, size}
+// (what the list showed; nil skips this) or changes meanwhile. The new transcript carries stamp before it appears. Returns nil on success.
 NSString *ReplaceSyncedSession(NSString *profile, NSString *organization, NSString *configFolder, NSString *slug, NSString *session,
-    NSData *transcript, NSData *record, long long stamp, NSURL *(^trash)(NSURL *path), NSString *(^guard)(void));
-// Gives a published transcript the source's modification time, so both sides then read as the same version.
+    NSData *transcript, NSData *record, long long stamp, NSDictionary *expected, NSURL *(^trash)(NSURL *path), NSString *(^guard)(void));
+// Sets a transcript's modification time. Writes already carry the source's time; self-tests use this for fixtures.
 void SetSyncedSessionDate(NSString *configFolder, NSString *slug, NSString *session, long long stamp);
 // True once the account has its one account/organization folder; a session cannot be published before that.
 BOOL SyncTargetReady(NSString *profile);

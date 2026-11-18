@@ -1,5 +1,12 @@
 # 项目状态
 
+## macOS 往返同步漏报修复（2026-11-18，未发布）
+
+- 复现：用旧代码和临时合成账号（仓库目录下的一次性夹具，未接触真实账号）A→B，B 追加后回传 A，A 再追加并保留修改时间，`SessionVersionAt` 给 B 返回“已是最新”。
+- 修复：对齐 Windows 1.9.8。`SessionSyncRows` 带上文件大小，`CleanSession` 带上来源快照大小；`MergeLinkedSessions` 先按修改时间、再按同步版本序号排序，同时间两端都在上次同步后改过时标记冲突；`SessionVersionAt` 返回 3 表示冲突。每条成功写入后 `SessionSyncRecordBaseline` 更新偏好 `sessionSyncBaselines`（`账号:会话ID` → 时间、字节数、版本序号）。同步窗口和最近会话共用同一个读取函数和判断；冲突行不可勾选、菜单项停用，显示“多端同时有更改，无法判定先后”。`PublishSyncedSession`／`ReplaceSyncedSession` 在发布前给临时正文设置并核对来源时间（主流程不再事后调用 `SetSyncedSessionDate`），替换额外核对目标仍是列表时的大小和时间。
+- 自检：`scripts/build.sh` 构建并 `--self-test` 全部通过；新增 `TestSessionRoundTrip`：真实列出、清理、发布／替换，偏好每轮从磁盘重读，共 6 次写入（A→B 首发，再 B→A、A→B 交替 5 轮，第 1 轮后时间不变），每轮断言来源账号、目标“有更新”、写后两端最新、目标 JSONL 含此前每轮消息；另覆盖第三个账号停在旧版本、同时间双端修改为冲突、列表后目标变化拒绝替换（字节与废纸篓不变）、旧关联按时间判断并在下一次同步后补记、偏好校验。同步窗口与最近会话菜单的冲突／版本序号状态在 `--self-test` 与 `--ui-self-test`（须给绝对输出路径）中断言，均通过。变异检查：让基线失效后自检在第 2 轮失败。
+- 未验证：真实账号同步与官方客户端显示、GUI 手动操作；版本号未改（仍 1.8.7），未生成 DMG、未发布。
+
 ## Windows 1.9.8 往返同步漏报修复（2026-11-18，已发布）
 
 - [Windows 1.9.8 发布页](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/windows-v1.9.8) 已设为 Latest，标签对应 `805eda1`。安装升级、回滚、篡改拒绝 3 个场景与发布校验 10 个离线场景通过。发布脚本预演及正式构建均通过。

@@ -913,8 +913,8 @@ static const CGFloat QuotaX = 212, QuotaWidth = 112, RingSize = 58;
 - (void)targetChanged:(id)sender {
     NSString *to = @(self.target.selectedTag).stringValue; NSDate *now = NSDate.date;
     for (NSUInteger i = 0; i < self.rows.count; i++) {
-        NSDictionary *session = self.sessions[i]; NSNumber *held = session[@"versions"][to][@"stamp"];
-        BOOL current = held && [held compare:session[@"stamp"]] != NSOrderedAscending, update = held && !current;
+        NSDictionary *session = self.sessions[i]; NSInteger held = SessionVersionAt(session,to.integerValue);
+        BOOL current = held >= 2, update = held == 1; // 3: conflicting changes, both kept and neither offered
         self.rows[i].enabled = !current;
         // Only this method's own ticks are taken back when the target changes, never the user's.
         if (update) { self.rows[i].state = NSControlStateValueOn; [self.autoTicked addIndex:i]; }
@@ -923,7 +923,7 @@ static const CGFloat QuotaX = 212, QuotaWidth = 112, RingSize = 58;
             [self.autoTicked removeIndex:i];
         }
         NSString *where = [NSString stringWithFormat:L(@"账号 %02ld · %@"),(long)[session[@"account"] integerValue],HandoffAge(session[@"modified"],now)];
-        self.details[i].stringValue = [NSString stringWithFormat:@"%@ · %@",where,current ? L(@"已是最新") : held ? L(@"有更新") : L(@"新增")];
+        self.details[i].stringValue = [NSString stringWithFormat:@"%@ · %@",where,held == 3 ? L(@"多端同时有更改，无法判定先后") : current ? L(@"已是最新") : held ? L(@"有更新") : L(@"新增")];
     }
     [self update];
 }
@@ -1520,7 +1520,8 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
         [Hex(palette[0]) setFill]; [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:8 yRadius:8] fill];
         DrawCentered(number,bounds,@{NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],NSForegroundColorAttributeName:Hex(palette[1])});
     };
-    NSString *where = [NSString stringWithFormat:L(@"最新版本在%@"),[self accountLabel:n]];
+    BOOL conflict = SessionVersionAt(session,n) == 3;
+    NSString *where = conflict ? L(@"多端同时有更改，无法判定先后") : [NSString stringWithFormat:L(@"最新版本在%@"),[self accountLabel:n]];
     badge.toolTip = where; badge.accessibilityElement = YES; badge.accessibilityRole = NSAccessibilityStaticTextRole; badge.accessibilityLabel = where; [cell addSubview:badge];
     NSTextField *title = Text(session[@"title"],NSMakeRect(58,7,450,20),[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],Hex(0x2B2622)); title.toolTip = session[@"title"]; [cell addSubview:title];
     // Account, project and sidebar group, then where the linked copies stand: this row is always the newest version.
@@ -1532,7 +1533,7 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
         [copies addObject:[NSString stringWithFormat:SessionVersionAt(session,other) == 2 ? L(@"账号 %02ld 已同步") : L(@"账号 %02ld 是旧版本"),(long)other]];
     }
     NSMutableAttributedString *detail = [[NSMutableAttributedString alloc] initWithString:[parts componentsJoinedByString:@" · "] attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:Hex(0x8A8178)}];
-    if (copies.count) [detail appendAttributedString:[[NSAttributedString alloc] initWithString:[@" · " stringByAppendingString:[copies componentsJoinedByString:L(@"，")]] attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium],NSForegroundColorAttributeName:Hex(0x9A5A32)}]];
+    if (copies.count) [detail appendAttributedString:[[NSAttributedString alloc] initWithString:[@" · " stringByAppendingString:conflict ? where : [copies componentsJoinedByString:L(@"，")]] attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium],NSForegroundColorAttributeName:Hex(0x9A5A32)}]];
     NSTextField *line = Text(@"",NSMakeRect(58,28,450,16),[NSFont systemFontOfSize:12],Hex(0x8A8178)); line.attributedStringValue = detail;
     line.lineBreakMode = NSLineBreakByTruncatingTail; line.toolTip = [NSString stringWithFormat:@"%@\n%@",session[@"project"][@"path"] ?: @"",where]; [cell addSubview:line];
     NSDate *modified = session[@"modified"]; NSDateFormatter *format = [NSDateFormatter new];
@@ -1551,9 +1552,9 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
     [menu addItemWithTitle:L(@"同步到（目标须已正常退出）") action:nil keyEquivalent:@""].enabled = NO;
     for (NSNumber *account in self.recentAccounts) {
         NSInteger n = account.integerValue, held = SessionVersionAt(session,n); BOOL running = self.processes[account].count > 0;
-        NSString *state = held == 2 ? (n == [session[@"account"] integerValue] ? L(@"来源") : L(@"已是最新")) : running ? L(@"运行中，请先退出") : held ? L(@"有更新，替换旧版本") : L(@"新增副本");
+        NSString *state = held == 3 ? L(@"多端同时有更改，无法判定先后") : held == 2 ? (n == [session[@"account"] integerValue] ? L(@"来源") : L(@"已是最新")) : running ? L(@"运行中，请先退出") : held ? L(@"有更新，替换旧版本") : L(@"新增副本");
         NSMenuItem *item = [menu addItemWithTitle:[NSString stringWithFormat:@"%@ · %@",[self accountLabel:n],state] action:@selector(recentSyncTo:) keyEquivalent:@""];
-        item.target = self; item.tag = n; item.representedObject = session; item.enabled = held != 2 && !running;
+        item.target = self; item.tag = n; item.representedObject = session; item.enabled = held < 2 && !running;
     }
     return menu;
 }
@@ -1803,6 +1804,8 @@ static void TestUpdateQuits(void) {
 static NSString *const InitialSyncKey = @"initialSyncAccounts";
 static NSString *const SessionLinksKey = @"sessionSyncLinks";
 static NSString *const SessionPlainTitlesKey = @"sessionSyncPlainTitles"; // account:id only; never title or group text.
+// {"account:id": {stamp, size, revision}} of each endpoint at its last sync; never title or text. Kept by reset like the links.
+static NSString *const SessionBaselinesKey = @"sessionSyncBaselines";
 static void RememberPlainSessionTitle(NSUserDefaults *preferences, NSInteger account, NSString *session) {
     NSMutableArray *plainTitles = [[preferences arrayForKey:SessionPlainTitlesKey] ?: @[] mutableCopy];
     NSString *key = [NSString stringWithFormat:@"%ld:%@",(long)account,session];
@@ -1839,6 +1842,13 @@ static void TestInitialSync(void) {
     [target selectItemWithTag:2]; [picker targetChanged:nil];
     NSCAssert(picker.rows[0].state == NSControlStateValueOn && picker.rows[0].enabled && [picker.details[0].stringValue containsString:L(@"有更新")],@"one nanosecond older reads as changed and starts ticked");
     NSCAssert(!picker.rows[3].enabled && picker.rows[3].state == NSControlStateValueOff && [picker.details[3].stringValue containsString:L(@"已是最新")],@"same version cannot be ticked");
+    // Same time: the sync revision decides; changes on two sides at once are a conflict nobody is offered.
+    SessionSyncPicker *revisions = [SessionSyncPicker new];
+    NSMutableDictionary *edited = [session(@"戊",@{@"1":@{@"stamp":@200,@"revision":@5},@"2":@{@"stamp":@200,@"revision":@4}},YES) mutableCopy]; edited[@"revision"] = @5;
+    NSMutableDictionary *clash = [session(@"己",@{@"1":@{@"stamp":@200},@"2":@{@"stamp":@200}},YES) mutableCopy]; clash[@"conflict"] = @YES;
+    [revisions viewWithSessions:@[edited,clash] target:target]; [target selectItemWithTag:2]; [revisions targetChanged:nil];
+    NSCAssert(revisions.rows[0].enabled && revisions.rows[0].state == NSControlStateValueOn && [revisions.details[0].stringValue hasSuffix:L(@"有更新")],@"a newer revision at the same time is an update");
+    NSCAssert(!revisions.rows[1].enabled && revisions.rows[1].state == NSControlStateValueOff && [revisions.details[1].stringValue hasSuffix:L(@"多端同时有更改，无法判定先后")],@"a conflict is explained and cannot be ticked");
     picker.rows[1].state = NSControlStateValueOn;
     [target selectItemWithTag:4]; [picker targetChanged:nil];
     NSCAssert(picker.rows[0].state == NSControlStateValueOff && [picker.details[0].stringValue containsString:L(@"新增")] && picker.rows[1].state == NSControlStateValueOn && picker.rows[3].enabled,@"switching target takes back automatic ticks only");
@@ -1956,7 +1966,7 @@ static void TestInitialSync(void) {
             NSMutableDictionary *row = session.mutableCopy; row[@"account"] = account; [sessions addObject:row];
         }
         [sessions sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"stamp" ascending:NO]]];
-        dispatch_async(dispatch_get_main_queue(), ^{ done(MergeLinkedSessions(sessions,[self.preferences arrayForKey:SessionLinksKey]),accounts); });
+        dispatch_async(dispatch_get_main_queue(), ^{ done(MergeLinkedSessions(sessions,[self.preferences arrayForKey:SessionLinksKey],SessionSyncBaselines([self.preferences objectForKey:SessionBaselinesKey])),accounts); });
     });
 }
 - (void)beginSyncProgress:(NSString *)title total:(NSUInteger)total {
@@ -2030,7 +2040,7 @@ static void TestInitialSync(void) {
             if (clean[@"error"]) [failures addObject:[NSString stringWithFormat:@"「%@」：%@",session[@"title"],clean[@"error"]]];
             else {
                 NSMutableDictionary *row = clean.mutableCopy; row[@"from"] = session[@"account"]; row[@"fromId"] = session[@"id"]; row[@"replaces"] = @(existing != nil);
-                row[@"group"] = session[@"group"]; row[@"project"] = session[@"project"][@"path"]; [cleans addObject:row];
+                row[@"group"] = session[@"group"]; row[@"project"] = session[@"project"][@"path"]; row[@"targetVersion"] = session[@"versions"][@(to).stringValue]; [cleans addObject:row];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2070,15 +2080,17 @@ static void TestInitialSync(void) {
         NSUInteger written = 0, replaced = 0; NSString *failure = nil;
         NSMutableArray *grouped = [NSMutableArray array]; NSString *groupFolder = nil; // [group, target sidebar ID] for the grouping instruction
         NSString *(^guard)(void) = ^NSString *{ return SessionSyncGuard(to); };
+        // An unrecognized record is left as it is, and the comparison falls back to modification times.
+        NSMutableDictionary *baselines = [SessionSyncBaselines([self.preferences objectForKey:SessionBaselinesKey]) mutableCopy];
         for (NSDictionary *clean in cleans) {
-            failure = [clean[@"replaces"] boolValue] ? ReplaceSyncedSession(ProfilePath(to),organization,CodeConfigFolder(to),clean[@"slug"],clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],[clean[@"stamp"] longLongValue],nil,guard)
-                : PublishSyncedSession(ProfilePath(to),organization,CodeConfigFolder(to),clean[@"slug"],clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],guard);
+            failure = [clean[@"replaces"] boolValue] ? ReplaceSyncedSession(ProfilePath(to),organization,CodeConfigFolder(to),clean[@"slug"],clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],[clean[@"stamp"] longLongValue],clean[@"targetVersion"],nil,guard)
+                : PublishSyncedSession(ProfilePath(to),organization,CodeConfigFolder(to),clean[@"slug"],clean[@"sessionId"],clean[@"jsonl"],clean[@"record"],[clean[@"stamp"] longLongValue],guard);
             if (failure) break;
-            SetSyncedSessionDate(CodeConfigFolder(to),clean[@"slug"],clean[@"sessionId"],[clean[@"stamp"] longLongValue]);
             // Record only successfully published copies so later syncs cannot mistake their original titles for legacy prefixes.
             RememberPlainSessionTitle(self.preferences,to,clean[@"sessionId"]);
             // Saved per session: quitting mid-batch must not leave published copies unlinked.
             [self.preferences setObject:LinkSessions([self.preferences arrayForKey:SessionLinksKey] ?: @[],[clean[@"from"] integerValue],clean[@"fromId"],to,clean[@"sessionId"]) forKey:SessionLinksKey];
+            if (baselines) { SessionSyncRecordBaseline(baselines,clean,to); [self.preferences setObject:baselines forKey:SessionBaselinesKey]; }
             replaced += [clean[@"replaces"] boolValue];
             NSString *sidebarId = clean[@"group"] ? SyncedSidebarId(ProfilePath(to),organization,clean[@"sessionId"]) : nil;
             if (sidebarId) { [grouped addObject:@[clean[@"group"],sidebarId]]; if (!groupFolder) groupFolder = clean[@"project"]; }
@@ -4542,6 +4554,8 @@ static int UISettingsTest(NSString *output) {
         NSCAssert([targets itemAtIndex:1].enabled && [[targets itemAtIndex:1].title hasSuffix:@"有更新，替换旧版本"] && ![targets itemAtIndex:3].enabled && [[targets itemAtIndex:3].title hasSuffix:@"来源"],@"an older copy can be replaced");
         targets = [launcher recentTargetMenu:launcher.recentSessions[2]];
         NSCAssert(![targets itemAtIndex:2].enabled && [[targets itemAtIndex:2].title hasSuffix:@"已是最新"],@"an equal copy is already current");
+        NSMutableDictionary *clash = [launcher.recentSessions[2] mutableCopy]; clash[@"conflict"] = @YES; targets = [launcher recentTargetMenu:clash];
+        for (NSInteger i = 1; i < targets.numberOfItems; i++) NSCAssert(![targets itemAtIndex:i].enabled && [[targets itemAtIndex:i].title hasSuffix:@"多端同时有更改，无法判定先后"],@"a conflict offers no target");
         launcher.recentSessions = @[]; [launcher updateRecent]; NSCAssert(!launcher.recentDiagnose.hidden && launcher.recentAllButton.hidden && launcher.nextRecent.hidden,@"no sessions offers diagnosis");
         launcher.recentSessions = nil; launcher.recentAccounts = nil; [launcher updateRecent];
         for (NSInteger n=1;n<=3;n++) launcher.buttons[n-1].enabled = YES;
