@@ -5,7 +5,7 @@ NSDictionary *DefaultSettings(void) {
              @"startPage":@0, @"restoreMinimized":@YES, @"refreshInterval":@1,
              @"showArtwork":@YES, @"showUsageHistory":@YES, @"logLimit":@500,
              @"localNotifications":@YES, @"notificationSound":@NO, @"allowUpdates":@NO,
-             @"usageAlert":@80, @"globalHotkeys":@NO, @"theme":@1, @"language":@0};
+             @"usageAlert":@80, @"globalHotkeys":@NO, @"autoNetworkRecording":@NO, @"theme":@1, @"language":@0};
 }
 // Each valid item from input replaces the base value; invalid or unknown items keep the base value.
 static NSDictionary *MergedSettings(id input, NSDictionary *base) {
@@ -14,6 +14,7 @@ static NSDictionary *MergedSettings(id input, NSDictionary *base) {
     NSDictionary *choices = @{@"startPage":@[@0,@1,@2,@3,@4], @"refreshInterval":@[@1,@3,@5], @"logLimit":@[@100,@500,@1000],
                               @"usageAlert":@[@0,@70,@80,@90], @"theme":@[@0,@1,@2], @"language":@[@0,@1]};
     for (NSString *key in result.allKeys) {
+        if ([key isEqual:@"autoNetworkRecording"]) continue;
         id value = input[key];
         if (![value isKindOfClass:NSNumber.class]) continue;
         if (choices[key] ? [choices[key] containsObject:value] : [@[@NO,@YES] containsObject:value]) result[key] = value;
@@ -33,6 +34,7 @@ NSDictionary *ValidatedSettings(id input) {
     for (NSString *key in result.allKeys) {
         id value = input[key];
         if (![value isKindOfClass:NSNumber.class]) continue;
+        if ([key isEqual:@"autoNetworkRecording"] && CFGetTypeID((__bridge CFTypeRef)value)!=CFBooleanGetTypeID()) continue;
         if (choices[key] ? [choices[key] containsObject:value] : [@[@NO,@YES] containsObject:value]) result[key] = value;
     }
     return result;
@@ -87,6 +89,10 @@ BOOL AllowedUpdateURL(NSURL *url, BOOL redirect) {
 }
 void TestSettings(void) {
     NSCAssert(![DefaultSettings()[@"allowUpdates"] boolValue], @"network off by default");
+    NSCAssert(![DefaultSettings()[@"autoNetworkRecording"] boolValue] &&
+              [ValidatedSettings(@{@"autoNetworkRecording":@YES})[@"autoNetworkRecording"] boolValue], @"local recording consent");
+    NSData *recordingImport=[@"{\"version\":1,\"settings\":{\"autoNetworkRecording\":true}}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSCAssert(![ImportedSettings(recordingImport,DefaultSettings())[@"autoNetworkRecording"] boolValue], @"import cannot grant recording consent");
     NSCAssert([ValidatedSettings(@"bad") isEqual:DefaultSettings()], @"malformed settings use defaults");
     NSDictionary *safe = ValidatedSettings(@{@"allowUpdates":@"YES",@"refreshInterval":@0,@"startPage":@99,@"logLimit":@999999,@"unknown":@YES});
     NSCAssert([safe isEqual:DefaultSettings()], @"reject invalid types, ranges and unknown settings");

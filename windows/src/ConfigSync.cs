@@ -58,7 +58,7 @@ namespace ClaudeLauncher {
             string relative=path.Substring(root.Length).TrimStart('\\','/');
             if(!Allowed(relative)) return false;
             string target=LinkTarget(path);
-            if(!TargetAllowed(target,Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),LauncherSettings.DataDirectory,Enumerable.Range(1,10).SelectMany(n=>ProfileDeletion.Candidates(n,Core.Root,ProfileDeletion.Local)))) return false;
+            if(!TargetAllowed(target,KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile),LauncherSettings.DataDirectory,Enumerable.Range(1,10).SelectMany(n=>ProfileDeletion.Candidates(n,Core.Root,ProfileDeletion.Local)))) return false;
             using(var guard=new LocalFiles(Path.GetDirectoryName(target),false)) { int count=0;long size=0; SafeTree(target,ref count,ref size); }
             return true;
         }

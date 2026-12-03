@@ -34,7 +34,7 @@ internal static class TutorialTests {
         typeof(LauncherUI).GetField("loginAccount", Flags).SetValue(protect, 3);
         Check(!protect.StartTutorialIfFirstRun() && !File.Exists(seen), "login protection postpones the tour without using it up");
         var ui = new LauncherUI(new LauncherSettings(), settings);
-        int launches = 0, asks = 0; ui.LaunchProvider = (n, path, accepted) => { launches++; return 1; }; ui.AskOverride = (t, d, b, c, s) => { asks++; return c; };
+        int launches = 0, asks = 0; ui.LaunchProvider = (n, path, accepted, link, dispatch) => { launches++; return new LaunchRecord { ProcessId=1 }; }; ui.AskOverride = (t, d, b, c, s) => { asks++; return c; };
         ui.ScanProvider = () => { throw new InvalidOperationException("the tour must not scan"); };
         var host = (FrameworkElement)ui.Snapshot(1, state);
         Check(ui.StartTutorialIfFirstRun() && File.Exists(seen), "first run plays and records immediately");
@@ -74,7 +74,7 @@ internal static class TutorialTests {
 
         // 引导期间托盘菜单或全局快捷键也不能启动账号。
         ui.StartTutorial();
-        var select = (Task)typeof(LauncherUI).GetMethod("Select", Flags).Invoke(ui, new object[] { 1, null });
+        var select = (Task)typeof(LauncherUI).GetMethod("Select", Flags).Invoke(ui, new object[] { 1, null, "window" });
         Check(select.IsCompleted && launches == 0 && asks == 0 && Field<HashSet<int>>(ui, "checking").Count == 0, "account selection is ignored during the tour");
         // 永久入口：选择窗默认没有步骤，Esc 关闭。
         ui.CloseTutorial(); ui.ShowTutorialPicker();

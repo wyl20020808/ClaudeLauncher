@@ -7,6 +7,61 @@ using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace ClaudeLauncher {
+    // Known Folder APIs ignore an environment override. Tests select a private
+    // profile before initializing paths; normal startup always asks Windows.
+    internal static class KnownFolderPaths {
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern bool CreateDirectory(string path,IntPtr security);
+        internal static string FixtureRoot { get; private set; }
+        internal static string Get(Environment.SpecialFolder folder) {
+            if(FixtureRoot==null)return Environment.GetFolderPath(folder);
+            switch(folder){
+            case Environment.SpecialFolder.LocalApplicationData:return Path.Combine(FixtureRoot,"fixture-local");
+            case Environment.SpecialFolder.ApplicationData:return Path.Combine(FixtureRoot,"fixture-roaming");
+            case Environment.SpecialFolder.UserProfile:return Path.Combine(FixtureRoot,"fixture-home");
+            default:return Environment.GetFolderPath(folder);
+            }
+        }
+        internal static void UseFixture(string path) {
+            if(FixtureRoot!=null)throw new InvalidOperationException("A fixture is already active");
+            string root=Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+            string temp=Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+            string name=Path.GetFileName(root);
+            if(!String.Equals(Path.GetDirectoryName(root),temp,StringComparison.OrdinalIgnoreCase) ||
+               !System.Text.RegularExpressions.Regex.IsMatch(name,@"\A(?:master-package-[0-9a-f]{32}|cm-[0-9a-f]{12})\z"))
+                throw new InvalidOperationException("Expected a private temporary fixture");
+            for(var parent=new DirectoryInfo(root);parent!=null;parent=parent.Parent)
+                if(parent.Exists && (parent.Attributes&FileAttributes.ReparsePoint)!=0)throw new IOException("Fixture path contains a reparse point");
+            FixtureRoot=root;
+            string work=Path.Combine(root,"t");
+            foreach(string p in new[]{work,Get(Environment.SpecialFolder.LocalApplicationData),Get(Environment.SpecialFolder.ApplicationData),Get(Environment.SpecialFolder.UserProfile)}) {
+                if(Directory.Exists(p) || File.Exists(p))throw new IOException("Fixture path already in use");
+                Directory.CreateDirectory(p);
+            }
+            Environment.SetEnvironmentVariable("TMP",work);
+            Environment.SetEnvironmentVariable("TEMP",work);
+            Environment.SetEnvironmentVariable("USERPROFILE",Get(Environment.SpecialFolder.UserProfile));
+            Environment.SetEnvironmentVariable("APPDATA",Get(Environment.SpecialFolder.ApplicationData));
+            Environment.SetEnvironmentVariable("LOCALAPPDATA",Get(Environment.SpecialFolder.LocalApplicationData));
+            Storage.TaskTemp=Path.Combine(work,"claude");
+            AssertFixture();
+        }
+        internal static void AssertFixture() {
+            if(FixtureRoot==null)throw new InvalidOperationException("No active fixture");
+            foreach(string p in new[]{Path.GetTempPath(),Core.Root,ProfileDeletion.Local,
+                Get(Environment.SpecialFolder.UserProfile),Diagnostics.DirectoryPath,LauncherSettings.DefaultPath,
+                LauncherSettings.LastPagePath,AccountNames.DefaultPath,LogStore.DefaultPath,UsageInterface.DefaultPath,
+                Updates.Cache,Storage.TaskTemp})
+                if(String.IsNullOrEmpty(p) || !Path.GetFullPath(p).StartsWith(FixtureRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("A native test write path is outside the fixture");
+        }
+        internal static int RunTest(Func<int> run) {
+            string path=Path.Combine(Path.GetTempPath(),"cm-"+Guid.NewGuid().ToString("N").Substring(0,12));
+            if(!CreateDirectory(path,IntPtr.Zero))throw new IOException("Cannot create a fresh isolated test root");
+            try {UseFixture(path);return run();}
+            finally {Directory.Delete(path,true);}
+        }
+    }
     // Keep directory handles open without delete sharing while accessing manager-owned files.
     internal sealed class LocalFiles : IDisposable {
         readonly List<SafeFileHandle> parents = new List<SafeFileHandle>();

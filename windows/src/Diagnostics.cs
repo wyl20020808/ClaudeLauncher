@@ -32,11 +32,11 @@ namespace ClaudeLauncher {
         internal static bool Disabled;
         static readonly object Gate = new object();
         internal static string DirectoryOverride = null;
-        public static string DirectoryPath { get { return DirectoryOverride ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Claude-MultiLauncher", "logs"); } }
+        public static string DirectoryPath { get { return DirectoryOverride ?? Path.Combine(KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData), "Claude-MultiLauncher", "logs"); } }
         static readonly string SessionFile = "launcher-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Process.GetCurrentProcess().Id + ".jsonl";
         internal static string CurrentFile { get { return Path.Combine(DirectoryPath, SessionFile); } }
         public static string Redact(string text) {
-            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string user = KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile);
             return (text ?? "").Replace(user, "%USERPROFILE%");
         }
         public static void Write(string action, string detail) {

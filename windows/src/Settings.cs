@@ -11,7 +11,7 @@ namespace ClaudeLauncher {
         public bool CloseToBackground = true, ShowTray = true, RememberPage, RestoreMinimized = true, ShowArtwork = true, ShowUsage = true, LocalNotifications = true, NotificationSound, AllowUpdates;
         public string StartPage = "instances";
         public int AccountSort, Theme = 1, Language;
-        public bool GlobalHotkeys;
+        public bool GlobalHotkeys, AutoNetworkRecording;
         public int RefreshInterval = 3, LogLimit = 500, UsageAlert = 80;
         // 读取失败的原因（已回落默认）；由调用方决定是否记录。
         public string LoadError;
@@ -30,7 +30,7 @@ namespace ClaudeLauncher {
             return new Dictionary<string, object> {
                 { "theme", Theme }, { "language", Language }, { "globalHotkeys", GlobalHotkeys }, { "accountSort", AccountSort }, { "usageAlert", UsageAlert }, { "closeToBackground", CloseToBackground }, { "showTray", ShowTray }, { "rememberPage", RememberPage }, { "startPage", StartPage },
                 { "refreshInterval", RefreshInterval }, { "restoreMinimized", RestoreMinimized }, { "showArtwork", ShowArtwork }, { "showUsage", ShowUsage }, { "logLimit", LogLimit },
-                { "localNotifications", LocalNotifications }, { "notificationSound", NotificationSound }, { "allowUpdates", AllowUpdates } };
+                { "localNotifications", LocalNotifications }, { "notificationSound", NotificationSound }, { "allowUpdates", AllowUpdates }, { "autoNetworkRecording", AutoNetworkRecording } };
         }
         // 逐项按类型与可选值校验，异常项回落默认；不接受未知键以外的任何路径、命令或地址。
         public static LauncherSettings FromValues(IDictionary<string, object> values) {
@@ -38,6 +38,7 @@ namespace ClaudeLauncher {
             return new LauncherSettings {
                 Theme = Pick(values,"theme",new[]{0,1,2},d.Theme), Language = Pick(values,"language",new[]{0,1},d.Language),
                 GlobalHotkeys = Flag(values, "globalHotkeys", d.GlobalHotkeys),
+                AutoNetworkRecording = Flag(values, "autoNetworkRecording", false),
                 AccountSort = Pick(values, "accountSort", new[] { 0, 1, 2 }, d.AccountSort),
                 UsageAlert = Pick(values, "usageAlert", new[] { 0, 70, 80, 90 }, d.UsageAlert),
                 CloseToBackground = Flag(values, "closeToBackground", d.CloseToBackground), ShowTray = Flag(values, "showTray", d.ShowTray),
@@ -72,7 +73,10 @@ namespace ClaudeLauncher {
             WriteAtomic(path, Serialize(values));
         }
         // 导出已保存的偏好：不含账号、别名、项目、凭据、登录保护或上次页面。
-        public string ExportJson() { return Serialize(new Dictionary<string, object> { { "version", 1 }, { "settings", Values() } }); }
+        public string ExportJson() {
+            var values = Values(); values.Remove("autoNetworkRecording");
+            return Serialize(new Dictionary<string, object> { { "version", 1 }, { "settings", values } });
+        }
 
         public LauncherSettings Import(byte[] bytes) {
             if (bytes.Length > 65536) throw new InvalidDataException("设置文件超过 64 KB");
@@ -82,7 +86,7 @@ namespace ClaudeLauncher {
             var incoming = (Dictionary<string, object>)data;
             var values = Values();
             foreach (var pair in incoming) {
-                if (!values.ContainsKey(pair.Key)) continue;
+                if (pair.Key=="autoNetworkRecording" || !values.ContainsKey(pair.Key)) continue;
                 var trial = new Dictionary<string, object>(values); trial[pair.Key] = pair.Value;
                 object parsed = FromValues(trial).Values()[pair.Key];
                 if (Object.Equals(parsed, pair.Value)) values[pair.Key] = parsed;

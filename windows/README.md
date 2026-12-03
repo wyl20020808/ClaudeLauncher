@@ -1,3 +1,21 @@
+## Windows 1.9.9 · Claude Master 网络记录
+
+只核查美国代理时，选择实际 Clash 日志，填写 `US=实际节点名`。显式代理另填本机入口，TUN 模式留空。先开始记录，再冷启动 Claude，预览首页可看当时入口是否监听、首批连接选择及证据不足之处。无需选择具体账号。[启动核验说明](../docs/CLAUDE-MASTER.md)
+
+运行 `scripts/build.ps1` 需要 Go 1.24 或更新版本。脚本构建并校验原生 WPF 主程序和配套的 `ClaudeNetworkObserver.exe`，并执行网络监测测试。便携使用时两个文件须位于同一目录。可在「启动行为」开启自动记录，在「网络记录」选账号和时段预览，再用「定位运行」核对启动来源、覆盖时段和该次运行的网络事件。[网络记录说明](../docs/CLAUDE-MASTER.md)
+
+在「系统设置 → 启动行为」可查看当前记录状态、暂停本次记录或打开详情。手动开始后也可关闭详情继续记录。选择时段和账号、点击「预览报告」，开头显示本期见过几次运行、哪些有 Master 创建证据、多少次在 Master 开着时仍有采样缺口。用「定位运行」按 PID 和系统创建时间跳到明细。导出包含整个已预览的范围。[查看双账号实际报告](../docs/examples/claude-master-windows-summary.txt)
+
+冷启动回执取自原有手动流程返回的 Windows 进程句柄。Master 比对句柄创建时间、WMI 主进程 PID、已知安装目录和账号参数，再核对该进程确实拥有可见窗口。实际窗口出现在另一个 PID、多个主进程竞争，或仅有单实例转交调用返回时，保留来源未知。这里核对的是安装位置与系统进程身份。报告不提供 Authenticode 签名鉴定。
+
+开发者可从仓库根目录运行 `windows/scripts/build.ps1 -OutputDirectory build/windows-master` 执行 Windows 隔离测试，随后运行 `build/windows-master/LauncherTests.exe --monitor-ui-load` 复测同一合成日志输入下的采集器 CPU、工作集、写入和 WPF 队列响应。写入计数包含管道，另列实际记录文件增长。测试辅助进程只使用临时目录。
+
+Master 用受限令牌启动采集器。采集器在读取命令前核实自身令牌，并请求和回读禁止创建子进程的 Windows 策略。启动会话或明确保存预览时，宿主在专属目录新建一个文件，采集器只获该文件的追加句柄。只读预览已有记录无需写句柄。若采集器不能核实所需限制，实时记录及导出显示不可用。具体实测和权限适用范围见[验收记录](../docs/CLAUDE-MASTER-VERIFICATION.md)。Windows 安装包最低支持 10.0.19041。[Microsoft 子进程策略说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_process_mitigation_child_process_policy)
+
+采集器沿用当前用户令牌。临时文件实测表明，普通同级配置允许取得写句柄，带拒绝写入 DACL 的夹具返回 Win32 5。记录目录之外的写入由程序固定路径、逐级校验和独占新建规则约束。另一个实验使用仅限制写入的令牌并加入独立限制 SID，既有记录目录也拒绝新增文件。产品保留原有目录权限。进程身份无法复核时，相应实例的连接与覆盖时长保留未知。[Microsoft 限制令牌说明](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)
+
+`windows/scripts/test-master-package.ps1 -Package <便携 ZIP 或构建目录>` 用交付文件执行独立验收。测试将主程序与采集器复制到临时目录，核验两个测试进程的冷启动及激活回执、后台计时、关闭采集器后重新预览与导出、实际令牌的文件访问，以及配置和输入的前后内容。测试模拟窗口与焦点，并把主程序诊断和采集器记录分别定向到临时目录。
+
 ## Windows 1.9.8（2026-11-18）
 
 同一会话在两个账号间来回同步时，即使追加消息后文件修改时间没变，“同步会话”和“最近会话”也能识别有更新的一端。若两个账号都在相同时间修改了会话，启动器会提示无法判定先后，并保留两份内容。升级前已有的关联会在下一次成功同步后启用这项判断。
@@ -73,7 +91,7 @@ Windows 1.8.4 已包含 macOS 1.7.17 的六批同步：趋势、配置同步、�
 
 # Windows 版
 
-按 [跨平台行为规格](../docs/SPEC.md) 原生实现，不与 macOS 共享代码。由此前独立维护的 Windows 启动器（发布版 1.2.0）整合而来，2026-10-28 对齐 macOS 1.6，随后升级到 1.7.0 并实现新的更新协议（feature/windows-sync）。本目录是开发版，未发布，也未替换客户包。
+按 [跨平台行为规格](../docs/SPEC.md) 原生实现，不与 macOS 共享代码。由此前独立维护的 Windows 启动器（发布版 1.2.0）整合而来，2026-10-28 对齐 macOS 1.6，随后升级到 1.7.0 并实现新的更新协议（feature/windows-sync）。Windows 官方版本以本项目 GitHub Releases 中的安装程序为准。
 
 ## 技术栈
 
@@ -141,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
 - 先卸载再安装（SPEC）：用固定 AppId 查当前用户的卸载项；已安装时提示“检测到已安装 x.y.z，将先卸载再安装新版”。随后按 PID 核对、对旧安装目录中运行的启动器窗口发送正常关闭（WM_CLOSE，不结束进程，不涉及 Claude），等待退出；再静默运行旧版卸载程序，等卸载项和旧卸载程序都消失后才安装新版。启动器无法正常关闭（如删除未完成）或旧版卸载失败、超时，都中止安装并提示原因。
 - 卸载只删除安装的 `ClaudeLauncher.exe`、卸载程序以及自建更新在安装目录内留下的 `.previous-*`、`.new-*`、`.failed-*` 文件。**不删除任何账号数据目录**（`%APPDATA%\Claude-*`、`%LOCALAPPDATA%\Claude-Data`、商店版 `Packages\Claude_*`），也不删除启动器日志、登录保护和删除状态目录 `%LOCALAPPDATA%\Claude-MultiLauncher`。
 - 升级覆盖安装时，Inno Setup 只会请求关闭占用本程序文件的进程（启动器本身），不涉及 Claude。
-- 版本号 1.9.8（程序集 1.9.8.0，见 `src/Updates.cs`）；与 macOS 各自递增，不要求一致。
+- 版本号 1.9.9（程序集 1.9.9.0，见 `src/Updates.cs`）；与 macOS 各自递增，不要求一致。
 - 安装向导为简体中文：`installer/ChineseSimplified.isl` 取自 Inno Setup 官方源码 `Files/Languages/ChineseSimplified.isl`（6.5.0+；6.7.3 安装包未自带）。
 - **代码签名：未签名。** 本机没有代码签名证书，安装程序和 `ClaudeLauncher.exe` 都没有 Authenticode 签名。客户首次运行会看到 SmartScreen“Windows 已保护你的电脑”，需点“更多信息 → 仍要运行”；部分杀毒软件可能更谨慎。需要正式证书（OV/EV）后在打包时对 exe 和 setup.exe 签名，此项待用户决定。
 - 应用内更新运行 Setup 的参数 `/SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`：只显示中文进度窗口（“正在卸载旧版… / 正在安装”），不显示向导页和确认框；`/RELAUNCH=1` 仅在静默模式下让 Setup 装好后重新打开启动器。1.7.1 及更早版本用 `/VERYSILENT`，不显示任何窗口。

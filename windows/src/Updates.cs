@@ -14,8 +14,8 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.9.8.0")]
-[assembly: AssemblyFileVersion("1.9.8.0")]
+[assembly: AssemblyVersion("1.9.9.0")]
+[assembly: AssemblyFileVersion("1.9.9.0")]
 // csc 直接编译时没有目标框架声明，运行时会退回旧路径规则（拒绝超过 260 字符的路径）；Claude 的缓存目录常超过此长度。
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 namespace ClaudeLauncher {
@@ -31,15 +31,15 @@ namespace ClaudeLauncher {
     }
 
     public static class Updates {
-        public const string Version = "1.9.8.0";
-        public const string DisplayVersion = "1.9.8";
+        public const string Version = "1.9.9.0";
+        public const string DisplayVersion = "1.9.9";
         public const string GitHubBase = "https://github.com/wyl20020808/ClaudeLauncher/releases/latest/download/";
         public const string ReleasesPage = "https://github.com/wyl20020808/ClaudeLauncher/releases";
         public const long SizeLimit = 50L * 1024 * 1024;
         const string ReleasePath = "/wyl20020808/ClaudeLauncher/releases/";
         const string AssetName = @"(latest-windows\.json|ClaudeLauncherSetup-[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}\.exe)";
         static readonly string[] AssetHosts = { "objects.githubusercontent.com", "release-assets.githubusercontent.com" };
-        public static readonly string Cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Claude-MultiLauncher", "updates");
+        public static readonly string Cache = Path.Combine(KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData), "Claude-MultiLauncher", "updates");
         // 已创建的网络请求数，供自检确认拒绝发生在建立连接之前。
         static int requests;
         public static int Requests { get { return requests; } }

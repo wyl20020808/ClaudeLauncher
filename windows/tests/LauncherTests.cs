@@ -27,6 +27,313 @@ public static class LauncherTests {
     }
     static int checks;
     static void Check(bool condition, string message) { checks++; if (!condition) throw new Exception(message); }
+    static void WaitForMonitor(Func<bool> ready, string message) {
+        var wait = System.Diagnostics.Stopwatch.StartNew();
+        while (!ready() && wait.Elapsed < TimeSpan.FromSeconds(10)) {
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.Background, new Action(delegate { frame.Continue = false; }));
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+            System.Threading.Thread.Sleep(10);
+        }
+        Check(ready(), message);
+    }
+    // A/B use actual child handles and query WMI only for the helper PIDs. HWND/focus are simulated off screen.
+    static void TestRecordFileGrant() {
+        string temp=Path.Combine(Path.GetTempPath(),"master-record-grant-"+Guid.NewGuid().ToString("N"));
+        string local=Path.Combine(temp,"Local"),sibling=Path.Combine(temp,"Sibling");
+        Directory.CreateDirectory(local);Directory.CreateDirectory(sibling);
+        string redirect=Path.Combine(local,"Claude Master"),keep=Path.Combine(sibling,"config.txt");
+        try {
+            File.WriteAllText(keep,"unchanged");
+            typeof(SelfTest).GetMethod("Junction",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)
+                .Invoke(null,new object[]{redirect,sibling});
+            bool rejected=false;string name;
+            try { using(ObserverRecordFile.Create(local,true,out name)){} }
+            catch(System.ComponentModel.Win32Exception){rejected=true;}
+            catch(InvalidDataException){rejected=true;}
+            Check(rejected && Directory.GetFileSystemEntries(sibling).Length==1 && File.ReadAllText(keep)=="unchanged",
+                "Host rejects a redirected record root before creating any file or directory in its target");
+            Directory.Delete(redirect);
+            using(var handle=ObserverRecordFile.Create(local,true,out name))
+                Check(!handle.IsInvalid && name.StartsWith("session-") && name.EndsWith(".jsonl"),"Exclusive session file in the pinned root");
+            Check(File.Exists(Path.Combine(redirect,"Network Records",name)),"Host and reader use the same record root");
+        } finally {
+            if(Directory.Exists(redirect) && (File.GetAttributes(redirect)&FileAttributes.ReparsePoint)!=0)Directory.Delete(redirect);
+            Directory.Delete(temp,true);
+        }
+    }
+    static void TestManualLaunchOrigins() {
+        var flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+        string root=Path.Combine(Path.GetTempPath(),"master-origin-"+Guid.NewGuid().ToString("N"));
+        string local=Path.Combine(root,"Local"),roaming=Path.Combine(root,"Roaming");
+        string executable=Path.Combine(local,@"Programs\Claude\Claude.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(executable));
+        File.Copy(System.Reflection.Assembly.GetExecutingAssembly().Location,executable);
+        var children=new List<System.Diagnostics.Process>();
+        var operations=new List<string>();
+        var snapshot=new List<Instance>();
+        string previousBase=NetworkMonitorWindow.RecordBaseOverride;
+        NetworkMonitorWindow.RecordBaseOverride=root;
+        var monitor=new NetworkMonitorWindow(new Window(),()=>snapshot,delegate {});
+        string previous=Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string journalDirectory=Path.Combine(root,"Claude Master","Network Records");
+        var sync=System.Threading.SynchronizationContext.Current;
+        try {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            Environment.SetEnvironmentVariable("LOCALAPPDATA",root);
+            var ui=new LauncherUI(new LauncherSettings { RestoreMinimized=true },Path.Combine(root,"settings.json"));
+            typeof(LauncherUI).GetField("networkMonitor",flags).SetValue(ui,monitor);
+            typeof(LauncherUI).GetField("executable",flags).SetValue(ui,executable);
+            ui.HasData=n=>n<=3;
+            ui.ValidateStorage=n=>System.Threading.Tasks.Task.FromResult(0);
+            ui.AskOverride=(title,message,buttons,cancel,defaultChoice)=>Array.IndexOf(buttons,"仍然启动");
+            Func<int,string,LaunchRecord> start=(n,origin)=>{
+                var info=Core.PrepareLaunch(n,executable,roaming);
+                info.CreateNoWindow=true; info.RedirectStandardInput=true;info.Arguments+=" --wait-on-test-pipe";
+                var requested=DateTime.UtcNow;
+                var child=System.Diagnostics.Process.Start(info);children.Add(child);
+                operations.Add(origin+"-"+n);
+                return LaunchRecord.FromChild(child,requested);
+            };
+            var external=start(2,"external");
+            Func<List<Instance>> read=()=>{
+                snapshot.Clear();
+                foreach(var child in children) {
+                    using(var query=new System.Management.ManagementObjectSearcher(
+                        "SELECT ProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId="+child.Id))
+                    using(var rows=query.Get())foreach(System.Management.ManagementObject row in rows)using(row)
+                        snapshot.Add(Core.ParseProcess(row,roaming,local));
+                }
+                return snapshot.ToList();
+            };
+            ui.ScanProvider=()=>System.Threading.Tasks.Task.FromResult(read());
+            ui.LaunchProvider=(n,path,risk,link,dispatch)=>{ if(dispatch!=null)dispatch();return start(n,"Master"); };
+            int focused=0;
+            ui.WindowFor=pid=>new IntPtr(pid);
+            ui.FocusWindow=hwnd=>{ focused=hwnd.ToInt32();operations.Add("focus-"+snapshot.Single(r=>r.ProcessId==focused).Number);return true; };
+            ui.ForegroundProcess=()=>focused;
+            var select=typeof(LauncherUI).GetMethod("Select",flags);
+            Action<int,string> click=(n,entry)=>{
+                var task=(System.Threading.Tasks.Task)select.Invoke(ui,new object[]{n,null,entry});
+                WaitForMonitor(()=>task.IsCompleted,"Manual account operation completed");task.GetAwaiter().GetResult();
+            };
+            read();
+            monitor.SetAutomatic(true);
+            WaitForMonitor(()=>monitor.Recording,"Fixture recorder started after the independent account");
+            click(1,"window");
+            typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            click(1,"tray");
+            click(2,"window");
+            click(3,"tray");
+            typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            Check(operations.SequenceEqual(new[]{"external-2","Master-1","focus-1","focus-2","Master-3"}),"Independent operation log across cold starts, repeat, preexisting account");
+            click(4,"window"); // The synthetic dialog declines creation.
+            ui.HasData=n=>n<=6;
+            ui.LaunchProvider=(n,path,risk,link,dispatch)=>{ dispatch();throw new IOException("fixture"); };
+            click(5,"window");
+            // A same-account external startup wins while the requested child only forwards and exits.
+            ui.LaunchProvider=(n,path,risk,link,dispatch)=>{
+                dispatch();
+                start(n,"racing-external");
+                var info=Core.PrepareLaunch(n,path,roaming);
+                info.Arguments+=" --launcher-test-probe";info.CreateNoWindow=true;info.RedirectStandardOutput=true;
+                var requested=DateTime.UtcNow;
+                using(var forwarder=System.Diagnostics.Process.Start(info)){
+                    var receipt=LaunchRecord.FromChild(forwarder,requested);
+                    if(!forwarder.WaitForExit(5000))throw new TimeoutException();
+                    return receipt;
+                }
+            };
+            click(6,"tray");
+            for(int i=0;i<2;i++)typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.StatusChange,DateTimeOffset.UtcNow);
+            monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.Suspend,DateTimeOffset.UtcNow);
+            monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.Resume,DateTimeOffset.UtcNow);
+            var prior=monitor.LaunchEvents(1,"window");
+            monitor.Pause();WaitForMonitor(()=>!monitor.Recording,"Fixture recorder stopped");
+            string file=Directory.GetFiles(journalDirectory,"session-*.jsonl").Single();
+            Check(File.ReadLines(file).Count(l=>l.Contains("系统通知即将休眠"))==1 && File.ReadLines(file).Count(l=>l.Contains("系统通知已唤醒"))==1,
+                "Injected short suspend and resume notifications reached the isolated worker");
+            Check(typeof(NetworkMonitorWindow).GetField("power",flags).GetValue(monitor)==null,"Recording stop unsubscribes the OS power listener");
+            var commands=File.ReadAllLines(file).Select(s=>new System.Web.Script.Serialization.JavaScriptSerializer()
+                .Deserialize<Dictionary<string,object>>(s)).Where(c=>c.ContainsKey("attempt")).ToList();
+            var attempts=commands.GroupBy(c=>(string)c["attempt"]).ToList();
+            Check(attempts.Count==7,"Each click has a distinct attempt in the real journal");
+            foreach(int i in new[]{0,3})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","启动调用已返回","已核实由 Master 启动"}),"One verified cold creation in each new slot");
+            foreach(int i in new[]{1,2})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起激活请求","通过 Master 激活已有实例"}),"Activations never claim a second creation");
+            Check((string)attempts[1].Last()["entryPoint"]=="tray" && (int)attempts[2].Last()["rootPid"]==external.ProcessId,"Entry point and real external PID");
+            Check(attempts[4].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 操作取消"}),"Cancellation before dispatch");
+            Check(attempts[5].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","Master 操作失败"}),"Failed dispatch has no returned or created stage");
+            Check(attempts[6].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","启动调用已返回","Master 操作结果未核实"}),"Forwarding child and competing external root remain distinct");
+            var wmi=read().Single(r=>r.Number==2);
+            Check(external.Matches(wmi) && Native.SameProcess(wmi),"Live WMI and OS handle agree on identity");
+            wmi.Started=wmi.Started.AddMilliseconds(1);
+            Check(!external.Matches(wmi) && !Native.SameProcess(wmi),"A reused PID cannot inherit a receipt");
+            Check(!Core.IsInstalledDesktop(executable,Path.Combine(root,"different")),"Lookalike executable outside the install root");
+            typeof(NetworkMonitorWindow).GetMethod("StartRecording",flags).Invoke(monitor,new object[]{false});
+            WaitForMonitor(()=>monitor.Recording,"Separate recording");
+            prior("click",null,DateTimeOffset.UtcNow);
+            monitor.Pause();WaitForMonitor(()=>!monitor.Recording,"Separate recording stopped");
+            string next=Directory.GetFiles(journalDirectory,"session-*.jsonl").Single(f=>f!=file);
+            Check(!File.ReadAllText(next).Contains("\"attempt\""),"A late callback from a prior authorization is discarded");
+            typeof(NetworkMonitorWindow).GetMethod("StartRecording",flags).Invoke(monitor,new object[]{false});
+            WaitForMonitor(()=>monitor.Recording && (DateTimeOffset)typeof(NetworkMonitorWindow).GetField("lastValid",flags).GetValue(monitor)>DateTimeOffset.MinValue,
+                "Isolated worker reported a valid system sample");
+            // Kill only this test window's own child, after checking its packaged image and isolated record root.
+            var worker=(System.Diagnostics.Process)typeof(NetworkMonitorWindow).GetField("worker",flags).GetValue(monitor);
+            Check(String.Equals(worker.MainModule.FileName,Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"ClaudeNetworkObserver.exe"),StringComparison.OrdinalIgnoreCase)
+                && Environment.GetEnvironmentVariable("LOCALAPPDATA")==root,"Verified fixture worker for abrupt exit");
+            worker.Kill();
+            WaitForMonitor(()=>!monitor.Recording && monitor.Status.Contains("最后有效采样"),"Worker exit exposes discovery time and last valid sample");
+        } finally {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(sync);
+            foreach(var child in children)using(child) { child.StandardInput.Close();if(!child.WaitForExit(5000))throw new IOException("Isolated helper did not exit"); }
+            monitor.Finish();
+            Environment.SetEnvironmentVariable("LOCALAPPDATA",previous);
+            NetworkMonitorWindow.RecordBaseOverride=previousBase;
+            Directory.Delete(root,true);
+        }
+    }
+    sealed class StalledWriter : StringWriter {
+        internal readonly System.Threading.ManualResetEvent writing=new System.Threading.ManualResetEvent(false);
+        internal readonly System.Threading.ManualResetEvent resume=new System.Threading.ManualResetEvent(false);
+        public override void WriteLine(string line) { writing.Set();resume.WaitOne();base.WriteLine(line); }
+    }
+    static void TestStalledPipe() {
+        var monitor=new NetworkMonitorWindow(new Window(),()=>new Instance[0],delegate {});
+        var flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+        var stalled=new StalledWriter();
+        var pipe=new NetworkMonitorWindow.CommandPipe(stalled,delegate {});
+        try {
+            typeof(NetworkMonitorWindow).GetField("input",flags).SetValue(monitor,pipe);
+            typeof(NetworkMonitorWindow).GetField("active",flags).SetValue(monitor,true);
+            var note=monitor.LaunchEvents(1,"window");
+            note("click",null,DateTimeOffset.UtcNow);
+            Check(stalled.writing.WaitOne(3000),"Background pipe writer reached fixture stall");
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            for(int i=0;i<=NetworkMonitorWindow.CommandPipe.Capacity;i++)note("request",null,DateTimeOffset.UtcNow);
+            Check(watch.ElapsedMilliseconds<1000 && !monitor.Recording && monitor.Status.Contains("通道已关闭"),
+                "A stalled bounded pipe closes without waiting on the WPF dispatcher");
+        } finally {
+            stalled.resume.Set();
+            Check(pipe.Finished(3000),"Aborted pipe discards the bounded backlog");
+            Check(stalled.ToString().Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries).Length==1,"Only the original in-flight line was written");
+            monitor.Finish();stalled.writing.Dispose();stalled.resume.Dispose();
+        }
+    }
+    static void TestNetworkMonitor() {
+        string sandbox = Path.Combine(Path.GetTempPath(), "claude-master-wpf-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sandbox);
+        string previous = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string previousBase=NetworkMonitorWindow.RecordBaseOverride;
+        var shutdown = Application.Current.ShutdownMode;
+        var parent = new Window();
+        NetworkMonitorWindow monitor = null;
+        try {
+            Application.Current.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Environment.SetEnvironmentVariable("LOCALAPPDATA", sandbox);
+            NetworkMonitorWindow.RecordBaseOverride=sandbox;
+            string inputsPath=Path.Combine(sandbox,"monitor-inputs.json");
+            monitor = new NetworkMonitorWindow(parent, () => new Instance[0], delegate {},inputsPath);
+            var nodes = Children(monitor).ToList();
+            var buttons = nodes.OfType<Button>().ToDictionary(b => (string)b.Content);
+            Func<string, Button> button = label => buttons[Appearance.Text(label)];
+            Action<string> click = label => button(label).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var report = nodes.OfType<TextBox>().Single(b => AutomationProperties.GetName(b) == "脱敏报告预览");
+            string directory = Path.Combine(sandbox, "Claude Master", "Network Records");
+            click("预览报告");
+            WaitForMonitor(() => report.Text.Contains("暂无"), "Empty preview reaches the packaged observer");
+            Check(!Directory.Exists(directory), "Preview must not create a journal");
+            string log=Path.Combine(sandbox,"clash.log");
+            File.WriteAllText(log,DateTime.UtcNow.AddMinutes(-13).ToString("o")+" [TCP] 127.0.0.1:51002(Claude.exe) --> claude.ai:443 using private-node\n");
+            nodes.OfType<TextBox>().Single(b=>AutomationProperties.GetName(b)==Appearance.Text("本地代理日志（可选，Mihomo）")).Text=log;
+            click("预览报告");
+            WaitForMonitor(()=>report.Text.Contains("缺少监测凭据 1 条"),"Existing Clash traffic is visible before consenting to recording");
+            Check(!Directory.Exists(directory) && !report.Text.Contains("private-node"),"Clash-only preview is read-only and redacted");
+            click("开始记录");
+            WaitForMonitor(() => button("停止记录").IsEnabled, "Start from the network window");
+            monitor.Close();
+            Check(monitor.Recording && !monitor.IsVisible,"Manual recording survives closing the details");
+            click("标记收到停用通知");
+            click("停止记录");
+            WaitForMonitor(() => !button("停止记录").IsEnabled, "Stop from the network window");
+            click("预览报告");
+            WaitForMonitor(() => button("保存脱敏报告").IsEnabled && report.Text.Contains("收到停用通知"), "Mark survives stop and preview");
+            click("保存脱敏报告");
+            WaitForMonitor(() => Directory.GetFiles(directory, "report-*.txt").Any(p => File.ReadAllText(p) == report.Text), "Saved report equals preview");
+            Check(Directory.GetFiles(directory).Length == 2, "One observer session and one explicit export");
+            var packagedWorker=(System.Diagnostics.Process)typeof(NetworkMonitorWindow).GetField("worker",System.Reflection.BindingFlags.Instance|
+                System.Reflection.BindingFlags.NonPublic).GetValue(monitor);
+            ObserverPermissions.Check(packagedWorker,sandbox,directory,log,Check);
+            Check(!File.Exists(inputsPath), "Manual recording does not save automatic input preferences");
+            string headings="Claude Master\n账号 01 · 本次运行 PID 12 · 系统创建 01:02 · 最后一次看见 01:03\n启动来源未知\n"+
+                "账号 01 · 本次运行 PID 12 · 系统创建 01:04 · 最后一次看见 01:05\n启动来源未知";
+            typeof(NetworkMonitorWindow).GetMethod("DisplayReport",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)
+                .Invoke(monitor,new object[]{headings});
+            var runs=nodes.OfType<ComboBox>().Single(box=>AutomationProperties.GetName(box)=="定位运行");
+            Check(runs.Items.Count==2,"Two runs with the same PID are individually navigable");
+            runs.SelectedIndex=1;
+            Check(report.Text.Substring(report.SelectionStart).StartsWith("账号 01 · 本次运行 PID 12 · 系统创建 01:04"),"Run selector jumps to the chosen creation");
+            nodes.OfType<ComboBox>().Single(box=>AutomationProperties.GetName(box)=="账号").SelectedIndex=1;
+            Check(runs.Items.Count==0 && !button("保存脱敏报告").IsEnabled,"Changing account invalidates run navigation and export");
+            nodes.OfType<ComboBox>().Single(box=>AutomationProperties.GetName(box)=="账号").SelectedIndex=0;
+            monitor.SetAutomatic(true);
+            WaitForMonitor(()=>monitor.Recording && File.Exists(inputsPath),"Local consent starts a hidden session and remembers selected inputs");
+            monitor.Close();
+            Check(monitor.Recording && !monitor.IsVisible,"Closing details while opted in keeps recording");
+            var timer=nodes.OfType<TextBlock>().Single(b=>AutomationProperties.GetName(b)=="本次监测计时");
+            WaitForMonitor(()=>!timer.Text.Contains("00:00:00　"),"Background collection updates the device clock");
+            string rotated=Path.Combine(sandbox,"prior.log");
+            File.WriteAllText(rotated,DateTime.UtcNow.AddMinutes(-20).ToString("o")+" [TCP] 127.0.0.1:55010 --> claude.ai:443 using DIRECT\n");
+            monitor.Preview(rotated);
+            WaitForMonitor(()=>report.Text.Contains("仅域名且缺少监测凭据的时间"),"Historical alternate source is usable while collecting");
+            Check(monitor.Recording && nodes.OfType<TextBox>().Any(b=>b.Text==log),"Historical reconciliation preserves the live source and session");
+            monitor.Pause();
+            WaitForMonitor(()=>!monitor.Recording,"Pause ends this session");
+            monitor.SetAutomatic(true);
+            Check(!monitor.Recording,"Applying unchanged consent does not resume a paused session");
+            monitor.Finish();
+            monitor=new NetworkMonitorWindow(parent,()=>new Instance[0],delegate {},inputsPath);
+            monitor.SetAutomatic(true);
+            WaitForMonitor(()=>monitor.Recording,"Next startup resumes after consent");
+            Check(!monitor.IsVisible && Children(monitor).OfType<TextBox>().Any(x=>x.Text==log),"Restores approved local file in the background");
+            monitor.SetAutomatic(false);
+            WaitForMonitor(()=>!monitor.Recording,"Disabling consent stops the active recording");
+            monitor.Finish(); monitor=null;
+
+            string settingsPath=Path.Combine(sandbox,"settings.json");
+            var ui=new LauncherUI(new LauncherSettings(),settingsPath);
+            var toggle=Children(ui.Snapshot(3,new List<Instance>())).OfType<CheckBox>().Single(b=>AutomationProperties.GetName(b)=="打开 Claude Master 时自动记录");
+            var field=typeof(LauncherUI).GetField("networkMonitor",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+            ui.ApplyRecordingPreference();
+            Check(toggle.IsChecked==false && field.GetValue(ui)==null,"First launch does not open the recorder");
+            toggle.IsChecked=true;toggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            monitor=(NetworkMonitorWindow)field.GetValue(ui);
+            WaitForMonitor(()=>monitor!=null && monitor.Recording,"Saving the real setting starts recording without opening a window");
+            var persisted=LauncherSettings.Load(settingsPath);
+            Check(persisted.AutoNetworkRecording && !persisted.ExportJson().Contains("autoNetworkRecording"),"Consent persists locally and stays out of settings exports");
+            byte[] imported=System.Text.Encoding.UTF8.GetBytes("{\"version\":1,\"settings\":{\"autoNetworkRecording\":true}}");
+            Check(!new LauncherSettings().Import(imported).AutoNetworkRecording,"Import cannot grant recording consent");
+            var pauseButton=Children(ui.Snapshot(3,new List<Instance>())).OfType<Button>().Single(b=>Equals(b.Content,"暂停本次"));
+            Check(pauseButton.IsEnabled,"Settings shows an active session");
+            pauseButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            WaitForMonitor(()=>!monitor.Recording && !pauseButton.IsEnabled && LauncherSettings.Load(settingsPath).AutoNetworkRecording,
+                "Settings pause stops this session while preserving the requested next startup");
+            toggle.IsChecked=false;toggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            WaitForMonitor(()=>!monitor.Recording && !LauncherSettings.Load(settingsPath).AutoNetworkRecording,"Disabling the real setting stops and persists");
+        } finally {
+            if (monitor != null) monitor.Finish();
+            parent.Close();
+            Environment.SetEnvironmentVariable("LOCALAPPDATA", previous);
+            NetworkMonitorWindow.RecordBaseOverride=previousBase;
+            Application.Current.ShutdownMode = shutdown;
+            // The helper closes its input on window close and may still be releasing the directory.
+            for (int i=0; i<30 && Directory.Exists(sandbox); i++) {
+                try { Directory.Delete(sandbox,true); } catch (IOException) { System.Threading.Thread.Sleep(30); }
+            }
+        }
+    }
     internal static System.Collections.Generic.IEnumerable<DependencyObject> Children(DependencyObject root) {
         yield return root;
         foreach (object child in LogicalTreeHelper.GetChildren(root)) {
@@ -36,7 +343,8 @@ public static class LauncherTests {
     }
     [STAThread]
     public static int Main(string[] args) {
-        Diagnostics.DirectoryOverride=Path.Combine(Path.GetTempPath(),"launcher-diagnostics-test-"+Guid.NewGuid().ToString("N"));
+        if(args.Contains("--wait-on-test-pipe")) { Console.ReadLine(); return 0; }
+        if(args.SequenceEqual(new[]{"--monitor-ui-load"}))return KnownFolderPaths.RunTest(MonitorBench.Run);
         if (args.Contains("--exit-test-probe")) { System.Threading.Thread.Sleep(600); return 17; }
         if (args.Contains("--launcher-test-probe")) {
             Console.WriteLine(Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("env:" + Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"))));
@@ -44,7 +352,7 @@ public static class LauncherTests {
             return 0;
         }
         // 控制台代码页无法输出中文时，未处理异常连消息都打印不出，这里转为 Base64 以保证可读。
-        try { return Run(); }
+        try { return KnownFolderPaths.RunTest(Run); }
         catch (Exception error) {
             Console.WriteLine("FAIL (UTF-8 Base64): " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(error.GetType().Name + ": " + error.Message + "\n" + error.StackTrace)));
             return 1;
@@ -108,6 +416,10 @@ public static class LauncherTests {
         // 构造原生界面以验证 XAML 和控件，测试不显示窗口、不启动 Claude。
         new System.Windows.Application();
         TestWindowFrame();
+        TestNetworkMonitor();
+        TestStalledPipe();
+        TestRecordFileGrant();
+        TestManualLaunchOrigins();
         // 合成设置与临时设置路径：不读写用户真实的 settings.json。
         string settingsDir = Path.Combine(Path.GetTempPath(), "claude-settings-test-" + Guid.NewGuid().ToString("N"));
         string settingsFile = Path.Combine(settingsDir, "settings.json");

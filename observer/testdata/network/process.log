@@ -1,0 +1,5 @@
+2026-11-28T04:00:01Z [TCP] 127.0.0.1:51001(Claude Helper) --> api.anthropic.com:443 match DomainSuffix(anthropic.com) using GROUP[SharedNode]
+2026-11-28T04:00:01Z [TCP] 127.0.0.1:51002(Claude) --> 203.0.113.20:443 match IPCIDR(203.0.113.0/24) using GROUP[SharedNode]
+2026-11-28T04:00:01Z [TCP] 127.0.0.1:52001(browser.exe) --> private-history.claude.ai:443 match DomainSuffix(claude.ai) using GROUP[BrowserNode]
+2026-11-28T04:00:01Z [TCP] 127.0.0.1:53001(Claude) --> cli-only.claude.ai:443 using GROUP[SharedNode]
+2026-11-28T04:00:01Z [UDP] 10.0.0.10:51500(Claude) --> 203.0.113.21:443 match IPCIDR(203.0.113.0/24) using DIRECT

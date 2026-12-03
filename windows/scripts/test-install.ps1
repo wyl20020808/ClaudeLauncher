@@ -12,6 +12,7 @@ $arguments = @('/nologo','/target:exe','/main:InstallHarness','/reference:System
 foreach ($name in @('WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll','UIAutomationClient.dll','UIAutomationTypes.dll')) { $arguments += '/reference:' + (Join-Path $framework ('WPF/' + $name)) }
 $arguments += '/resource:' + $key + ',ClaudeLauncher.UpdateKey'
 $sources = @('src/ClaudeLauncher.cs','src/ProfileDeletion.cs','src/Updates.cs','src/Settings.cs','src/LocalFiles.cs','src/ConfigSync.cs','src/Projects.cs','src/Appearance.cs','src/DisplayNameReader.cs','src/Usage.cs','src/Diagnostics.cs','src/Handoff.cs','src/ProxyCheck.cs','src/SessionSync.cs','src/Organization.cs','src/SupportReport.cs','src/SidebarGroups.cs','src/Tutorial.cs','src/Storage.cs','src/LauncherUI.cs','tests/InstallHarness.cs') | ForEach-Object { Join-Path $projectRoot $_ }
+$sources += @('src/NetworkMonitorWindow.cs','src/ObserverRecordFile.cs','src/RestrictedObserverProcess.cs') | ForEach-Object { Join-Path $projectRoot $_ }
 foreach ($kind in @('old','new')) {
     $folder = Join-Path $fixture $kind
     [IO.Directory]::CreateDirectory($folder) | Out-Null

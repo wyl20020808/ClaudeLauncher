@@ -24,15 +24,41 @@ namespace ClaudeLauncher {
         public int Number, ProcessId;
         public string Executable;
         public DateTime Started;
+        internal bool KnownDesktop;
+        internal List<MonitorChild> MonitorChildren;
+        internal bool ChildScanComplete;
+    }
+    internal sealed class MonitorChild {
+        internal int Pid, Parent;
+        internal DateTime Started;
+        internal string Image;
     }
     // 仅记录本次由启动器启动并带 CLAUDE_CONFIG_DIR 的进程；不读取进程环境变量。
     public sealed class LaunchRecord {
         public int ProcessId;
-        public DateTime Requested;
+        public DateTime Requested, Started;
+
+        internal bool Matches(Instance row) {
+            // WMI CreationDate reports microseconds. A handle from CreateProcess has 100 ns precision.
+            return row != null && Started != DateTime.MinValue && Started >= Requested &&
+                row.ProcessId == ProcessId && row.Started.ToUniversalTime().Ticks / 10 == Started.Ticks / 10;
+        }
+
+        [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long created,
+            out long exited, out long kernel, out long user);
+        internal static LaunchRecord FromChild(Process child, DateTime requested) {
+            var receipt=new LaunchRecord { ProcessId=child.Id,Requested=requested };
+            try {
+                long created, exited, kernel, user;
+                if(GetProcessTimes(child.Handle,out created,out exited,out kernel,out user))
+                    receipt.Started=DateTime.FromFileTimeUtc(created);
+            } catch(InvalidOperationException) { } catch(System.ComponentModel.Win32Exception) { }
+            return receipt;
+        }
     }
 
     public static class Core {
-        public static string Root { get { return Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData); } }
+        public static string Root { get { return KnownFolderPaths.Get(Environment.SpecialFolder.ApplicationData); } }
         public static string Folder(int number, string root) {
             if (number < 1 || number > 10) throw new ArgumentOutOfRangeException("number");
             return number == 1 ? null : Path.Combine(root, number == 2 ? "Claude-Second" : "Claude-Profile-" + number.ToString("00"));
@@ -86,24 +112,95 @@ namespace ClaudeLauncher {
                 Path.Combine(programFilesX86, @"Claude\Claude.exe")
             }.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         }
-        public static List<Instance> Scan() {
-            var result = new List<Instance>();
-            int session = Process.GetCurrentProcess().SessionId;
-            using (var query = new ManagementObjectSearcher("SELECT ProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE Name='claude.exe' AND SessionId=" + session))
-            using (var rows = query.Get()) {
-                foreach (ManagementObject row in rows) using (row) {
-                    string path = row["ExecutablePath"] as string;
-                    if (String.IsNullOrEmpty(path)) throw new InvalidOperationException("无法检查一个 Claude 进程。请用普通用户权限运行 Claude 和启动器。");
-                    if (!IsDesktop(path)) continue;
-                    string command = row["CommandLine"] as string;
-                    if (command != null && IsHelper(command)) continue;
-                    int number = NumberFromCommand(command, Root);
-                    string created = row["CreationDate"] as string;
-                    result.Add(new Instance { Number = number, ProcessId = Convert.ToInt32(row["ProcessId"]), Executable = path,
-                        Started = created == null ? DateTime.MinValue : ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime() });
+        public static List<Instance> Scan() { return Scan(false); }
+        internal static List<Instance> Scan(bool monitorChildren) {
+            int session;
+            using(var master=Process.GetCurrentProcess())session=master.SessionId;
+            string parent=monitorChildren ? ", ParentProcessId" : "";
+            using (var query = new ManagementObjectSearcher("SELECT ProcessId, ExecutablePath, CommandLine, CreationDate"+parent+" FROM Win32_Process WHERE Name='claude.exe' AND SessionId=" + session))
+            using (var rows = query.Get())return ParseScan(rows,Root,ProfileDeletion.Local,monitorChildren);
+        }
+        internal static List<Instance> ParseScan(ManagementObjectCollection rows,string roaming,string local,bool monitorChildren) {
+            var result=new List<Instance>();
+            var children=monitorChildren ? new List<MonitorChild>() : null;
+            bool partial=false;
+            foreach(ManagementObject row in rows)using(row) {
+                var instance=ParseScanRow(row,roaming,local,children,ref partial);
+                if(instance!=null)result.Add(instance);
+            }
+            if(children!=null) {
+                var roots=result.Where(x=>x.KnownDesktop && x.Number>=1 && x.Number<=10 && x.Started!=DateTime.MinValue)
+                    .GroupBy(x=>x.Number).Where(g=>g.Count()==1).Select(g=>g.First())
+                    .GroupBy(x=>x.ProcessId).Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.First());
+                var links=children.GroupBy(x=>x.Pid).Where(g=>g.Count()==1 && !roots.ContainsKey(g.Key)).ToDictionary(g=>g.Key,g=>g.First());
+                var rootPids=new HashSet<int>(result.Select(x=>x.ProcessId));
+                partial|=links.Count!=children.Count;
+                foreach(var child in links.Values) {
+                    var link=child;
+                    for(int depth=0;depth<16;depth++) {
+                        Instance root;
+                        if(roots.TryGetValue(link.Parent,out root)) {
+                            if(root.Started<=link.Started && String.Equals(child.Image,root.Executable,StringComparison.OrdinalIgnoreCase)) {
+                                if(root.MonitorChildren==null)root.MonitorChildren=new List<MonitorChild>();
+                                root.MonitorChildren.Add(child);
+                            } else partial=true;
+                            break;
+                        }
+                        MonitorChild parent;
+                        if(!links.TryGetValue(link.Parent,out parent)) {
+                            if(!rootPids.Contains(link.Parent))partial=true;
+                            break;
+                        }
+                        if(parent.Started>link.Started || !String.Equals(child.Image,parent.Image,StringComparison.OrdinalIgnoreCase)) {
+                            partial=true;break;
+                        }
+                        link=parent;
+                        if(depth==15)partial=true;
+                    }
                 }
+                foreach(var root in roots.Values)root.ChildScanComplete=!partial;
             }
             return result;
+        }
+        internal static Instance ParseProcess(ManagementObject row,string roaming,string local) {
+            bool partial=false;
+            return ParseScanRow(row,roaming,local,null,ref partial);
+        }
+        static Instance ParseScanRow(ManagementObject row,string roaming,string local,List<MonitorChild> children,ref bool partial) {
+            string path = row["ExecutablePath"] as string;
+            if (String.IsNullOrEmpty(path)) throw new InvalidOperationException("无法检查一个 Claude 进程。请用普通用户权限运行 Claude 和启动器。");
+            if (!IsDesktop(path)) return null;
+            string command = row["CommandLine"] as string;
+            if (command != null && IsHelper(command)) {
+                if(children!=null && IsInstalledDesktop(path,local)) {
+                    try {
+                        string born=row["CreationDate"] as string;
+                        if(children.Count>=256 || born==null || row["ParentProcessId"]==null)partial=true;
+                        else children.Add(new MonitorChild { Pid=Convert.ToInt32(row["ProcessId"]),Parent=Convert.ToInt32(row["ParentProcessId"]),
+                            Started=ManagementDateTimeConverter.ToDateTime(born).ToUniversalTime(),Image=path });
+                    } catch(ManagementException) {partial=true;}
+                      catch(ArgumentOutOfRangeException) {partial=true;}
+                      catch(OverflowException) {partial=true;}
+                }
+                return null;
+            }
+            int number = NumberFromCommand(command, roaming, local);
+            string created = row["CreationDate"] as string;
+            return new Instance { Number=number, ProcessId=Convert.ToInt32(row["ProcessId"]), Executable=path,
+                KnownDesktop=IsInstalledDesktop(path,local),
+                Started=created==null ? DateTime.MinValue : ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime() };
+        }
+        // Narrow the observer's source set to known install locations. An arbitrary Programs\Claude suffix is insufficient.
+        internal static bool IsInstalledDesktop(string path,string local) {
+            var comparison=StringComparison.OrdinalIgnoreCase;
+            string classic=Path.Combine(local,"AnthropicClaude")+Path.DirectorySeparatorChar;
+            if(path.StartsWith(classic,comparison) && Regex.IsMatch(path.Substring(classic.Length),
+                @"^(app-[^\\]+\\)?Claude\.exe$",RegexOptions.IgnoreCase))return true;
+            foreach(string folder in new[]{Path.Combine(local,@"Programs\Claude"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Claude"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),"Claude")})
+                if(String.Equals(path,Path.Combine(folder,"Claude.exe"),comparison))return true;
+            return Regex.IsMatch(path,@"^[A-Z]:\\(?:Program Files\\)?WindowsApps\\Claude_[^\\]+__pzs8sxrjxfjjc\\app\\Claude\.exe$",RegexOptions.IgnoreCase);
         }
         public static bool IsHelper(string command) {
             return SplitCommand(command).Skip(1).Any(a => a.StartsWith("--type=", StringComparison.Ordinal));
@@ -123,7 +220,7 @@ namespace ClaudeLauncher {
             if (number == 1) return "Code 默认";
             var found = running.Where(x => x.Number == number).ToList();
             if (found.Count == 0) return "Code 待启动";
-            return found.Count == 1 && record != null && found[0].ProcessId == record.ProcessId && found[0].Started >= record.Requested ? "Code 已指定" : "Code 未确认";
+            return found.Count == 1 && record != null && record.Matches(found[0]) ? "Code 已指定" : "Code 未确认";
         }
         public static string DeleteBlocker(int number, IEnumerable<Instance> running, bool busy, int protectedNumber) {
             if (number == 1) return "账号 01 是 Claude 默认目录，启动器不删除它。";
@@ -150,7 +247,7 @@ namespace ClaudeLauncher {
         public static string FindExecutable(List<Instance> running) {
             string existing = running.Select(x => x.Executable).FirstOrDefault(File.Exists);
             if (existing != null) return existing;
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string local = KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData);
             foreach (string path in InstallationCandidates(local, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86))) {
                 if (File.Exists(path)) return path;
             }
@@ -176,12 +273,17 @@ namespace ClaudeLauncher {
         public static int Launch(int number, string executable, bool riskAccepted) { return Launch(number, executable, riskAccepted, null); }
         // link：官方 claude://code/new 预填链接（SPEC 同步会话 · 侧栏分组），作为参数交给该账号；账号已运行时由 Claude 单实例锁转交给它。只预填，不发送。
         public static int Launch(int number, string executable, bool riskAccepted, string link) {
+            return LaunchWithReceipt(number, executable, riskAccepted, link).ProcessId;
+        }
+        internal static LaunchRecord LaunchWithReceipt(int number, string executable, bool riskAccepted, string link, Action dispatch = null) {
             Diagnostics.Write("account_launch", "slot=" + number + "; claude=" + executable + (link == null ? "" : "; link=code/new"));
             if (DeletionJournal.IsPending(number, ProfileDeletion.Local)) throw new IOException("该账号删除未完成，请先重试删除。");
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
             var info = PrepareLaunch(number, executable, Root, link);
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
-            using (var process = Process.Start(info)) return process.Id;
+            if (dispatch != null) dispatch();
+            DateTime requested = DateTime.UtcNow;
+            using (var child = Process.Start(info)) return LaunchRecord.FromChild(child, requested);
         }
         // 用户本次已接受隔离风险时，复核不再中止启动；路径不是文件夹仍然中止。
         internal static void Recheck(int number, string roaming, string local, bool riskAccepted) {
@@ -269,6 +371,13 @@ namespace ClaudeLauncher {
             return found;
         }
         public static bool IsMinimized(IntPtr window) { return window != IntPtr.Zero && IsIconic(window); }
+        internal static bool SameProcess(Instance expected) {
+            if (expected.Started==DateTime.MinValue)return false;
+            try { using(var process=Process.GetProcessById(expected.ProcessId))
+                return process.StartTime.ToUniversalTime().Ticks / 10 == expected.Started.ToUniversalTime().Ticks / 10;
+            } catch(ArgumentException) { return false; } catch(InvalidOperationException) { return false; }
+            catch(System.ComponentModel.Win32Exception) { return false; }
+        }
         public static int ForegroundProcess() { uint process; GetWindowThreadProcessId(GetForegroundWindow(), out process); return (int)process; }
         public static bool Focus(IntPtr window) {
             if (window == IntPtr.Zero) return false;
@@ -282,7 +391,7 @@ namespace ClaudeLauncher {
         public static string ShowSignalName { get { return @"Local\ClaudeProfileLauncher-show-" + WindowsIdentity.GetCurrent().User.Value; } }
         [STAThread]
         public static int Main(string[] args) {
-            if (args.Length == 1 && args[0] == "--self-test") { Diagnostics.Disabled=true; return SelfTest.Entry(); }
+            if (args.Length == 1 && args[0] == "--self-test") { Diagnostics.Disabled=true; return KnownFolderPaths.RunTest(SelfTest.Entry); }
             Diagnostics.Write("startup", "os=" + Environment.OSVersion + "; runtime=" + Environment.Version);
             AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e) { Diagnostics.Error("unhandled_exception", e.ExceptionObject as Exception); };
             TaskScheduler.UnobservedTaskException += delegate(object sender, UnobservedTaskExceptionEventArgs e) { Diagnostics.Error("unobserved_task", e.Exception); e.SetObserved(); };
@@ -308,6 +417,7 @@ namespace ClaudeLauncher {
                     catch (WaitHandleCannotBeOpenedException) { } // 旧版本没有该信号，退回按标题查找窗口。
                     for (int i = 0; i < 15; i++) {
                         IntPtr existing = Native.FindWindow(null, LauncherUI.Title);
+                        if (existing == IntPtr.Zero) existing = Native.FindWindow(null, "Claude 多开启动器");
                         if (existing != IntPtr.Zero) { Native.Focus(existing); return 0; }
                         Thread.Sleep(150);
                     }

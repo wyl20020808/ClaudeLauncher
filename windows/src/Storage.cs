@@ -247,7 +247,7 @@ namespace ClaudeLauncher {
             catch (Exception error) { Console.WriteLine("SELF-TEST FAIL: " + error.Message); return 1; }
         }
         public static void Run() {
-            string root = Path.Combine(Path.GetTempPath(), "claude-selftest-" + Guid.NewGuid().ToString("N"));
+            string root = Path.Combine(Path.GetTempPath(), "st-" + Guid.NewGuid().ToString("N").Substring(0,12));
             string roaming = Path.Combine(root, "Roaming"), local = Path.Combine(root, "Local");
             const string app = @"""C:\Program Files\WindowsApps\Claude_4.29.0.0_x64__pzs8sxrjxfjjc\app\claude.exe""";
             try {
@@ -299,7 +299,7 @@ namespace ClaudeLauncher {
                 // 保守 Code 状态：只认本次启动并仍存活的同一进程
                 var started = new DateTime(2026, 10, 28, 1, 0, 0, DateTimeKind.Utc);
                 var mine = new Instance { Number = 3, ProcessId = 303, Started = started };
-                var record = new LaunchRecord { ProcessId = 303, Requested = started.AddSeconds(-1) };
+                var record = new LaunchRecord { ProcessId = 303, Requested = started.AddSeconds(-1), Started = started };
                 Check(Core.CodeState(1, new[] { new Instance { Number = 1, ProcessId = 1 } }, null) == "Code 默认", "01 应为 Code 默认");
                 Check(Core.CodeState(3, rows, record) == "Code 待启动", "未运行应为 Code 待启动");
                 Check(Core.CodeState(3, new[] { mine }, record) == "Code 已指定", "本次启动的进程应为 Code 已指定");
@@ -381,7 +381,7 @@ namespace ClaudeLauncher {
                 Check(ConfigSync.LinkTarget(skill) == target, "目录联接目标解析错误");
                 Storage.Validate(2, roaming, local);
                 Directory.Delete(skill);
-                Junction(skill, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+                Junction(skill, KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile));
                 try { Storage.Validate(2, roaming, local); Check(false, "指向用户目录（~/.claude 上级）的联接必须拒绝"); }
                 catch (IOException error) { Check(error.Message.Contains(@"skills\shared"), "联接拒绝提示缺少路径"); }
                 Directory.Delete(skill);
@@ -790,7 +790,8 @@ namespace ClaudeLauncher {
         }
         static void Cleanup(string root) {
             string full = Path.GetFullPath(root);
-            if (!full.StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase) || !Path.GetFileName(full).StartsWith("claude-selftest-")) throw new IOException("自检清理路径无效");
+            if (!String.Equals(Path.GetDirectoryName(full),Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(full),@"\Ast-[0-9a-f]{12}\z")) throw new IOException("自检清理路径无效");
             if (!Directory.Exists(full)) return;
             // 先移除夹具内残留的链接本身，再递归删除，避免跟随链接。
             string extended = Storage.Extended(full);

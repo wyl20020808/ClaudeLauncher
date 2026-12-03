@@ -37,7 +37,7 @@ public static class UpdateTests {
                 bool rejected=false; try { Updates.VerifyFile(file,release.size,release.sha256); } catch(IOException) { rejected=true; }
                 check(rejected,"Corrupt download accepted");
             } finally { File.Delete(file); }
-            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string user = KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile);
             check(!Diagnostics.Redact(user+"\\sample").Contains(user), "Username not redacted");
         }
     }

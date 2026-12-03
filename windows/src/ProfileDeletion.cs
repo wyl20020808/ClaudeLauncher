@@ -9,7 +9,7 @@ using System.Text.RegularExpressions;
 
 namespace ClaudeLauncher {
     public static class ProfileDeletion {
-        public static string Local { get { return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); } }
+        public static string Local { get { return KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData); } }
         public static string[] Candidates(int number, string roaming, string local) {
             Core.Folder(number, roaming);
             string package = Path.Combine(local, @"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming");
