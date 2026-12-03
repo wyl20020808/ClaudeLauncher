@@ -1,11 +1,15 @@
-# Claude 启动器
+# Claude Master
 
 [![macOS release](https://img.shields.io/github/v/release/wyl20020808/ClaudeLauncher?filter=macos-v*&sort=semver&label=macOS&color=a8765a)](https://github.com/wyl20020808/ClaudeLauncher/releases/latest)
 ![platform](https://img.shields.io/badge/macOS-12%2B-lightgrey)
 ![platform](https://img.shields.io/badge/Windows-10%202004%2B-lightgrey)
 ![language](https://img.shields.io/badge/Objective--C-AppKit-blue)
 
-在一台电脑上同时管理多个 Claude 桌面账号的原生启动器。每个账号使用独立的数据目录启动同一份官方 Claude.app，不复制、修改或重签官方应用。
+**Claude Master**（中文名「Claude 大师」）面向 Windows 和 macOS，提供 Claude 桌面多账号管理、只读网络检测、连接记录和异常提醒。
+
+关心启动时的美国代理时，在网络记录中填写 `US=实际节点名`、选择 Clash 日志并先开始记录。默认预览按整台电脑列出 Claude 冷启动时的代理监听状态、首批连接决策和缺失证据。独立末跳记录可另外核对指定的美国出口 IP。[设置和报告读法](docs/CLAUDE-MASTER.md)
+
+每个账号使用独立数据目录，由用户手动启动或切换。在 **系统设置 → 启动行为** 可开启「打开 Claude Master 时自动记录」。从 **日志记录 → 网络记录…** 选择账号和时段，报告开头显示看见几次运行、几次能核实由 Master 创建、几次有采样缺口。按创建时间可定位单次运行、核对 Clash 证据并导出当前预览。收到平台停用通知时，也可以标记收到时间。Windows 从 1.9.9 起提供监测，macOS 对应功能待真机验证。[使用方法与证据判读](docs/CLAUDE-MASTER.md)
 
 > 非官方工具，与 Anthropic 无关联。所有管理功能只在本机执行，不向 Claude／Anthropic 发送任何请求。
 
@@ -51,7 +55,7 @@
 
 ### Windows
 
-Windows 版为独立的原生实现（C# / WPF），安装包 `ClaudeLauncherSetup-<版本>.exe` 同样发布在 Releases 中，需要 Windows 10 2004（19041）及以上。构建与验证见 [windows/README.md](windows/README.md)。当前发布版为 1.8.4，发布与待验证事项见 [项目状态](docs/STATUS.md)。
+Windows 版为独立的原生实现（C# / WPF），安装包 `ClaudeLauncherSetup-<版本>.exe` 发布在 Releases 中，需要 Windows 10 2004（19041）及以上。构建与验证见 [Windows 开发说明](windows/README.md)，发布记录见 [项目状态](docs/STATUS.md)。
 
 ## 使用
 
@@ -129,6 +133,7 @@ AGENTS.md                 开发约束
 
 | 文档 | 内容 |
 |------|------|
+| [Claude Master 产品定义](docs/CLAUDE-MASTER.md) | 品牌定位、多开与网络环境防护、双端首版验收场景 |
 | [docs/SPEC.md](docs/SPEC.md) | 两端共同遵循的行为规格 |
 | [docs/STATUS.md](docs/STATUS.md) | 版本、发布记录、验证结果与已知问题 |
 | [docs/使用说明.txt](docs/使用说明.txt) | 日常使用说明 |

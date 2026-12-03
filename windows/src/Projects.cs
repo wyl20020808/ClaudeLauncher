@@ -13,12 +13,12 @@ namespace ClaudeLauncher {
             if(full.Length==2 && full[1]==':') full+="\\";
             if(!Directory.Exists(full)||new DriveInfo(Path.GetPathRoot(full)).DriveType==DriveType.Network) throw new IOException("项目目录不存在或不是本地目录。");
             for(var parent=new DirectoryInfo(full);parent!=null;parent=parent.Parent) if((parent.Attributes&FileAttributes.ReparsePoint)!=0) throw new IOException("项目路径含重解析点。");
-            var protectedPaths=Enumerable.Range(1,10).SelectMany(n=>ProfileDeletion.Candidates(n,Core.Root,ProfileDeletion.Local)).Concat(new[]{LauncherSettings.DataDirectory,AppDomain.CurrentDomain.BaseDirectory,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".claude")});
+            var protectedPaths=Enumerable.Range(1,10).SelectMany(n=>ProfileDeletion.Candidates(n,Core.Root,ProfileDeletion.Local)).Concat(new[]{LauncherSettings.DataDirectory,AppDomain.CurrentDomain.BaseDirectory,Path.Combine(KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile),".claude")});
             if(full.Split('\\','/').Any(p=>p.Equals("ClaudeCodeConfig",StringComparison.OrdinalIgnoreCase)) || protectedPaths.Any(p=>Inside(full,p))) throw new IOException("不能添加账号、配置、启动器数据或安装目录。");
             return full;
         }
         internal static bool Inside(string path,string parent) { return String.Equals(path.TrimEnd('\\'),parent.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)||path.StartsWith(parent.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase); }
-        internal static bool SensitiveRoot(string path) { return String.Equals(path.TrimEnd('\\'),Path.GetPathRoot(path).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)||String.Equals(path,Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),StringComparison.OrdinalIgnoreCase); }
+        internal static bool SensitiveRoot(string path) { return String.Equals(path.TrimEnd('\\'),Path.GetPathRoot(path).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)||String.Equals(path,KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile),StringComparison.OrdinalIgnoreCase); }
         internal static List<LauncherUI.LocalProject> Load(string path) {
             LoadWarning=null;
             if(!File.Exists(path)) return new List<LauncherUI.LocalProject>();

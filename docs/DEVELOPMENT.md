@@ -14,9 +14,13 @@
 - `activatePID:account:prepare:`：校验 PID 后激活、尝试恢复窗口；可选项目交接在身份确认后执行。
 - `SelfTest`：合成数据测试，不读取真实凭据。
 
+运行复盘使用手动启动管道、主进程创建身份和本机记录文件。独立操作夹具及开关对比随工程提供。[复现步骤、权限和平台验收](CLAUDE-MASTER-VERIFICATION.md)
+
 ## 构建
 
 运行 `scripts/build.sh`，默认输出到项目 build/。可传入相对项目根目录或绝对输出路径。不要指定日常正在运行或已授权应用所在目录。
+
+Claude Master 的 AppKit 宿主继续由 Xcode 工具链编译。构建机还需 Go，macOS 12 目标使用 Go 1.24～1.26。构建脚本运行 `observer/` 下的离线测试，打包双架构组件到 `Contents/Helpers` 并与宿主签名。客户端无需安装 Go。[监测范围和验证状态](CLAUDE-MASTER.md)
 
 构建执行 clang、Info.plist 校验、临时本地签名、签名校验和内置自检。应用图标与菜单栏图标来自 resources/icon/（用户自有图标，源图 icon-source.webp），构建不再依赖本机 Claude.app 的图标；每次构建先清空输出应用，拒绝直接写入 /Applications。版本号与 build 号位于脚本生成的 Info.plist 内。
 

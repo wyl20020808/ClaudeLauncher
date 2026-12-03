@@ -42,7 +42,7 @@ public static class UiPreview {
             SaveJpeg(ui.Snapshot(0, state), size, Path.Combine(output, "guide-instances." + languages[language] + ".jpg"));
             var page = ui.Snapshot(4, state);
             foreach (var text in Tree(page).OfType<System.Windows.Controls.TextBlock>()) { string tip = text.ToolTip as string; if (tip != null && real.ContainsKey(tip) && text.Text.Contains("\\")) { text.Text = real[tip]; text.ToolTip = real[tip]; } }
-            foreach (var text in Tree(page).OfType<System.Windows.Controls.TextBlock>()) if (text.Text.IndexOf(Path.GetFileName(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), StringComparison.OrdinalIgnoreCase) >= 0) throw new InvalidOperationException("guide picture would show the local user name");
+            foreach (var text in Tree(page).OfType<System.Windows.Controls.TextBlock>()) if (text.Text.IndexOf(Path.GetFileName(KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile)), StringComparison.OrdinalIgnoreCase) >= 0) throw new InvalidOperationException("guide picture would show the local user name");
             SaveJpeg(page, size, Path.Combine(output, "guide-projects." + languages[language] + ".jpg"));
             var recent = ui.Snapshot(1, state); ui.SetRecent(LauncherUI.RecentDemo(DateTime.Now), new[] { 1, 2, 3 });
             Appearance.TranslateTree(recent); recent.Measure(size); recent.Arrange(new Rect(size)); recent.UpdateLayout();
@@ -53,6 +53,9 @@ public static class UiPreview {
     }
     [STAThread]
     public static void Main(string[] args) {
+        KnownFolderPaths.RunTest(delegate { RenderFixture(args); return 0; });
+    }
+    static void RenderFixture(string[] args) {
         Diagnostics.Disabled=true;
         new Application();
         if (args.Length == 2 && args[0] == "--guide") { GuideImages(args[1]); return; }

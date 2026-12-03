@@ -4,6 +4,7 @@ using ClaudeLauncher;
 public static class InstallHarness {
     [STAThread]
     public static int Main(string[] args) {
+        Diagnostics.DirectoryOverride = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fixture-diagnostics");
 #if OLD
         return 0;
 #else

@@ -24,7 +24,31 @@ namespace ClaudeLauncher {
 
     // 水墨浅色界面，布局坐标与 macOS 1.6 四个页面一致（主区域 808×720，侧栏 272）。
     public sealed class LauncherUI {
-        public const string Title = "Claude 多开启动器";
+        public const string Title = "Claude Master";
+        NetworkMonitorWindow networkMonitor;
+        sealed class ManualOpen {
+            readonly Action<string,Instance,DateTimeOffset> publish;
+            readonly NetworkMonitorWindow monitor;
+            readonly int session;
+            public LaunchRecord Receipt;
+            public string Stage;
+            public ManualOpen(NetworkMonitorWindow monitor,int account,string point) {
+                this.monitor=monitor;
+                if(monitor!=null) {
+                    session=monitor.LaunchSession;
+                    publish=monitor.LaunchEvents(account,point);
+                }
+                Note("click");
+            }
+            public void Note(string stage, Instance instance=null, DateTimeOffset? observed=null) {
+                Stage=stage;
+                if(publish!=null)publish(stage,instance,observed??DateTimeOffset.UtcNow);
+            }
+            public bool Recording { get { return publish!=null && monitor.LaunchSession==session; } }
+        }
+        readonly Dictionary<int,ManualOpen> awaitingWindow = new Dictionary<int,ManualOpen>();
+        DateTime networkScanUtc;
+        readonly Dictionary<int,string> networkPaths = new Dictionary<int,string>();
         const string Paper = "#FAF6F0", Ink = "#2B2622", Muted = "#6E655C", Faint = "#A59B90", Brown = "#A8765A";
         static readonly string[][] Palette = { new[] { "#FCE7D4", "#C0743A" }, new[] { "#E9E3FA", "#6A55C8" }, new[] { "#DDF0E6", "#3C8A68" }, new[] { "#FCE3DD", "#C75F47" } };
         static readonly FontFamily Icons = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
@@ -92,12 +116,16 @@ namespace ClaudeLauncher {
         int scanGeneration, updateGeneration;
         internal Func<int,bool> HasData;
         internal Func<int,Task> ValidateStorage = number => Task.Run(() => Storage.Validate(number,Core.Root,ProfileDeletion.Local));
-        internal Func<int,string,bool,int> LaunchProvider = Core.Launch;
-        internal Func<int,string,bool,string,int> LinkLaunchProvider = Core.Launch;
+        internal Func<int,string,bool,string,Action,LaunchRecord> LaunchProvider = Core.LaunchWithReceipt;
+        internal Func<int,IntPtr> WindowFor = Native.WindowFor;
+        internal Func<IntPtr,bool> FocusWindow = Native.Focus;
+        internal Func<int> ForegroundProcess = Native.ForegroundProcess;
+        readonly Func<int,string> displayFolder;
+        readonly bool localProxyCheck;
         internal Func<int,string,UsageRecord> UsageReader = UsageInterface.ReadProcess;
         // 仅供测试：替代模态对话框，返回按钮序号。
         internal Func<string,string,string[],int,int,int> AskOverride = null;
-        internal Func<Task<List<Instance>>> ScanProvider = () => Task.Run(() => Core.Scan());
+        internal Func<Task<List<Instance>>> ScanProvider;
         DateTime nextHeartbeat = DateTime.MinValue;
 
         static SolidColorBrush B(string hex) { return Appearance.Brush(hex); }
@@ -171,7 +199,7 @@ namespace ClaudeLauncher {
         }
 
         public LauncherUI() : this(LauncherSettings.Load(LauncherSettings.DefaultPath), LauncherSettings.DefaultPath, true) {
-            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string profile = KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile);
             CodeNameFiles = n => CodeUserName.Candidates(n, profile, Core.Root, ProfileDeletion.Local);
             Render();
         }
@@ -194,6 +222,13 @@ namespace ClaudeLauncher {
         }
         // 测试与离屏预览传入合成设置和临时路径，不读写用户的真实设置。
         internal LauncherUI(LauncherSettings initial, string path, bool realData = false) {
+            ScanProvider=()=>{
+                var monitor=networkMonitor;
+                bool children=monitor!=null && monitor.Recording;
+                return Task.Run(()=>Core.Scan(children));
+            };
+            localProxyCheck=realData;
+            displayFolder=realData ? (Func<int,string>)Core.DisplayFolder : number=>IOPath.Combine(IOPath.GetDirectoryName(path),"slot-"+Two(number));
             HasData = realData ? (Func<int,bool>)Core.HasData : n => false;
             settings = initial; draft = initial.Clone(); settingsPath = path; Appearance.Theme=initial.Theme; Appearance.Language=initial.Language; Appearance.Refresh();
             try { if (File.Exists(path + ".accountLastUsed")) accountLastUsed = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(path + ".accountLastUsed")).ToDictionary(p => int.Parse(p.Key), p => p.Value) ?? new Dictionary<int, DateTime>(); } catch { }
@@ -249,7 +284,7 @@ namespace ClaudeLauncher {
             At(sidebar, new Image { Source = logo }, 32, 54, 58, 58);
             var brand = At(sidebar, T("Claude", 40, Ink, FontWeights.Normal), 98, 42);
             brand.FontFamily = new FontFamily("Georgia, Cambria, Times New Roman");
-            At(sidebar, T("多开启动器", 17, Ink, FontWeights.Medium), 100, 96);
+            At(sidebar, T("Master", 17, Ink, FontWeights.Medium), 100, 96);
             At(sidebar, T("DESKTOP · V" + Updates.DisplayVersion, 9, Muted, FontWeights.Normal), 101, 126);
             string[][] items = { new[] { "实例管理", "" }, new[] { "最近会话", "" }, new[] { "日志记录", "" }, new[] { "系统设置", "" }, new[] { "项目管理", "" } };
             for (int i = 0; i < 5; i++) {
@@ -308,6 +343,8 @@ namespace ClaudeLauncher {
 
             // 日志记录
             var logsPage = PageTitled(2, "日志记录");
+            var network = At(logsPage, Action("网络记录…", "Btn", null, 14), 357, 56, 133, 44);
+            network.Click += delegate { ShowNetworkMonitor(); };
             var export = At(logsPage, Action("导出日志", "Btn", "", 14), 502, 56, 128, 44);
             export.Click += delegate { ExportLogs(); };
             var clear = At(logsPage, Action("清空日志", "Btn", "", 14), 640, 56, 132, 44);
@@ -364,6 +401,7 @@ namespace ClaudeLauncher {
             pages[0].PreviewMouseLeftButtonUp += async delegate { await ReadUsage(); };
             window.Loaded += async delegate {
                 await Refresh(); timer.Start();
+                if (!closed && tray!=null) ApplyRecordingPreference();
                 if (!closed) StartTutorialIfFirstRun();
                 await ReadUsage();
                 // SPEC 网络边界：已保存开启时，每次打开启动器检查一次；只在有新版时提示，失败只记日志。
@@ -391,7 +429,7 @@ namespace ClaudeLauncher {
             window.PreviewKeyDown += async delegate(object sender, KeyEventArgs e) {
                 if (TutorialKey(e.Key)) { e.Handled = true; return; }
                 int n = e.Key >= Key.D0 && e.Key <= Key.D9 ? (int)e.Key - (int)Key.D0 : -1;
-                if (n >= 0 && Keyboard.Modifiers == ModifierKeys.Control) { if (n == 0) n = 10; if (HasData(n)) { e.Handled = true; await Select(n); } }
+                if (n >= 0 && Keyboard.Modifiers == ModifierKeys.Control) { if (n == 0) n = 10; if (HasData(n)) { e.Handled = true; await Select(n,null,"hotkey"); } }
             };
             Application.Current.SessionEnding += delegate { exiting = true; };
         }
@@ -424,7 +462,7 @@ namespace ClaudeLauncher {
         IntPtr ExitHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
             if (msg == 0x0312 && wParam.ToInt32() >= 7101 && wParam.ToInt32() <= 7110) {
                 int number = wParam.ToInt32() - 7100; handled = true;
-                if (HasData(number)) window.Dispatcher.BeginInvoke(new Action(async () => await Select(number)));
+                if (HasData(number)) window.Dispatcher.BeginInvoke(new Action(async () => await Select(number,null,"hotkey")));
             }
             if (msg == ExitMessage) { handled = true; if (!deleting) ExitLauncher(); }
             return IntPtr.Zero;
@@ -438,6 +476,34 @@ namespace ClaudeLauncher {
             tray.ContextMenuStrip = menu;
             tray.MouseClick += delegate(object sender, System.Windows.Forms.MouseEventArgs e) { if (e.Button == System.Windows.Forms.MouseButtons.Left) ShowMain(); };
             tray.DoubleClick += delegate { ShowMain(); };
+        }
+        NetworkMonitorWindow EnsureNetworkMonitor() {
+            if (networkMonitor != null) return networkMonitor;
+            networkMonitor = new NetworkMonitorWindow(window, () => {
+                var age=DateTime.UtcNow-networkScanUtc;
+                return healthy && age>=TimeSpan.Zero && age<=TimeSpan.FromSeconds(15) ? instances : null;
+            }, (number, text, alert) => {
+                if (number > 0 && cards.ContainsKey(number)) {
+                    networkPaths[number] = text;
+                    cards[number].Dot.ToolTip = text;
+                }
+                if (alert && settings.LocalNotifications && tray != null && tray.Visible)
+                    tray.ShowBalloonTip(4000, Title, text.Length > 240 ? text.Substring(0,240) : text, System.Windows.Forms.ToolTipIcon.Warning);
+            },settingsPath+".network-recording");
+            networkMonitor.RecordingStateChanged+=SyncRecordingStatus;
+            networkMonitor.Closed += delegate { networkMonitor = null;SyncRecordingStatus(); };
+            return networkMonitor;
+        }
+        void ShowNetworkMonitor() { EnsureNetworkMonitor().Present(window); }
+        void SyncRecordingStatus() {
+            if(recordingStatus==null)return;
+            recordingStatus.Text=networkMonitor==null ? Appearance.Text("尚未记录。") : networkMonitor.Status;
+            recordingStatus.ToolTip=recordingStatus.Text;
+            pauseRecording.IsEnabled=networkMonitor!=null && networkMonitor.Recording;
+        }
+        internal void ApplyRecordingPreference() {
+            if(settings.AutoNetworkRecording)EnsureNetworkMonitor().SetAutomatic(true);
+            else if(networkMonitor!=null)networkMonitor.SetAutomatic(false);
         }
         void ShowMain() {
             if (closed) return;
@@ -465,12 +531,13 @@ namespace ClaudeLauncher {
                 foreach (var entry in entries) {
                     int number = entry.Item1;
                     var item = new System.Windows.Forms.ToolStripMenuItem(entry.Item2 + (registeredHotkeys.Contains(number) ? "  Ctrl+Alt+" + (number % 10) : "")) { Enabled = entry.Item3 };
-                    item.Click += async delegate { if (incompleteDeletes.Contains(number)) await Delete(number); else await Select(number); };
+                    item.Click += async delegate { if (incompleteDeletes.Contains(number)) await Delete(number); else await Select(number,null,"tray"); };
                     menu.Items.Add(item);
                 }
             }
             menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
             var check = new System.Windows.Forms.ToolStripMenuItem("检查更新…") { Enabled = !updating };
+            menu.Items.Add(Appearance.Text(networkMonitor!=null && networkMonitor.Recording?"网络记录中…":"网络记录…"), null, delegate { ShowNetworkMonitor(); });
             check.Click += async delegate { ShowMain(); await CheckUpdate(true); };
             menu.Items.Add(check);
             var exit = new System.Windows.Forms.ToolStripMenuItem("退出启动器");
@@ -491,6 +558,7 @@ namespace ClaudeLauncher {
         void ExitLauncher() {
             if (deleting) { ShowMain(); Message("请先完成或取消当前删除操作。", true); return; }
             exiting = true;
+            if(networkMonitor!=null)networkMonitor.Finish();
             if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
             window.Close();
             Application.Current.Shutdown();
@@ -662,7 +730,7 @@ namespace ClaudeLauncher {
             } catch (Exception error) { return error.Message; }
             return null;
         }
-        static string CodeConfigFolder(int number) { return SessionSync.ConfigFolder(number, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Core.Root, ProfileDeletion.Local); }
+        static string CodeConfigFolder(int number) { return SessionSync.ConfigFolder(number, KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile), Core.Root, ProfileDeletion.Local); }
         static string[] SyncProfiles(int number) { return ProfileDeletion.Candidates(number, Core.Root, ProfileDeletion.Local); }
         // 启动器自己的文件，恢复默认不清除（SPEC 版本判断、新账号提示）。
         string LinksPath { get { return IOPath.Combine(IOPath.GetDirectoryName(settingsPath), "session-links.json"); } }
@@ -923,7 +991,7 @@ namespace ClaudeLauncher {
             string[] profiles = SyncProfiles(to); string organization = null, problem = null;
             bool located = await Task.Run(() => SessionSync.ResolveTarget(profiles, Organization.Read, out organization, out problem));
             if (!located) { Message("没有确定写入位置，未写入。", true); Alert("无法同步到这个账号", problem); return false; }
-            var failures = new List<string>(); string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var failures = new List<string>(); string home = KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile);
             var cleans = await WithSyncProgress("正在生成清理副本", selected.Count, report => {
                 var result = new List<CleanedSession>(); int done = 0;
                 foreach (var session in selected) {
@@ -993,22 +1061,22 @@ namespace ClaudeLauncher {
         internal const string PasteHint = "指令同时会复制到剪贴板。账号启动较慢时输入框可能是空的，粘贴即可。";
         async Task FinishSessionSync(int to, string title, string info, List<KeyValuePair<string, string>> grouped, string folder) {
             string instruction = SidebarGroups.Instruction(grouped);
-            if (instruction == null) { if (Ask(title, info, new[] { "打开账号 " + Two(to), "完成" }, 1, 0) == 0) await Select(to); return; }
+            if (instruction == null) { if (Ask(title, info, new[] { "打开账号 " + Two(to), "完成" }, 1, 0) == 0) await Select(to,null,"sync"); return; }
             var names = grouped.Select(p => p.Key.Trim()).Distinct(StringComparer.Ordinal).ToList();
             int choice = Ask(title, info + "\n\n" + GroupOffer(grouped.Select(p => p.Value).Distinct().Count(), names, to) + "\n\n" + Appearance.Text(PasteHint), new[] { "打开并建分组", "只打开账号 " + Two(to), "完成" }, 2, 0);
-            if (choice == 1) { await Select(to); return; }
+            if (choice == 1) { await Select(to,null,"sync"); return; }
             if (choice != 0) return;
             string link = SidebarGroups.NewSessionLink(instruction, folder);
             Diagnostics.Write("session_sync_group_prompt", "groups=" + names.Count + "; sessions=" + grouped.Count + "; prefill=" + (link != null));
             if (link == null) {
                 bool copied = false; try { ClipboardWriter(instruction); copied = true; } catch (Exception error) { Diagnostics.Error("session_sync_group_clipboard", error); }
                 Alert("指令太长，不能自动填入", copied ? "分组指令已复制到剪贴板。打开账号后，新建一个 Code 会话，粘贴、检查后自己发送。" : "无法复制到剪贴板。请减少一次同步的会话数量后再试。");
-                if (copied) await Select(to);
+                if (copied) await Select(to,null,"sync");
                 return;
             }
             // 冷启动较慢时 Claude 可能丢掉预填的 q，启动时同时把指令复制到剪贴板（见 CopyLinkPrompt）。
             linkPrompt = instruction;
-            try { await Select(to, link); } finally { linkPrompt = null; }
+            try { await Select(to, link,"sync"); } finally { linkPrompt = null; }
         }
         // 预填链接真正交给目标账号时才复制；复制失败只记日志，不阻止打开。
         internal Action<string> ClipboardWriter = text => Clipboard.SetText(text);
@@ -1094,7 +1162,7 @@ namespace ClaudeLauncher {
             StartTutorial(); return true;
         }
         List<TutorialStep> TutorialStepList() {
-            var steps = new List<TutorialStep> { new TutorialStep { Title = "欢迎使用 Claude 启动器", Body = "用 1 分钟认识账号、项目、同步会话和最近会话。引导期间不会启动账号，也不会改动任何数据。", Targets = new FrameworkElement[0] } };
+            var steps = new List<TutorialStep> { new TutorialStep { Title = "欢迎使用 Claude Master", Body = "用 1 分钟认识账号、项目、同步会话和最近会话。引导期间不会启动账号，也不会改动任何数据。", Targets = new FrameworkElement[0] } };
             int first = Enumerable.Range(1, 10).FirstOrDefault(n => cards[n].Root.Visibility == Visibility.Visible);
             if (first != 0) steps.Add(new TutorialStep { Title = "启动或切换账号", Body = "点击整张卡片，未运行时启动，运行中打开窗口。三个点菜单可以启动、打开、关闭或删除实例。", Targets = new FrameworkElement[] { cards[first].Action } });
             steps.Add(new TutorialStep { Title = "新建账号", Body = "点这里创建下一个空闲账号，然后在打开的 Claude 里登录。最多 10 个。", Targets = new FrameworkElement[] { create } });
@@ -1339,7 +1407,8 @@ namespace ClaudeLauncher {
         readonly Canvas[] settingsSections = new Canvas[6];
         readonly Button[] settingsTabs = new Button[6];
         readonly List<Action> settingsSync = new List<Action>();
-        TextBlock settingsFeedback, autoStartStatus;
+        TextBlock settingsFeedback, autoStartStatus, recordingStatus;
+        Button pauseRecording;
         int settingsSection;
         bool syncingSettings;
         // 布局游标：当前分类画布、纵向位置、当前分组卡片。
@@ -1373,6 +1442,14 @@ namespace ClaudeLauncher {
             var autoToggle=At(settingsCanvas,new CheckBox { Style=(Style)window.FindResource("Switch"),IsChecked=AutoStart.PointsTo(AutoStart.Current(),Assembly.GetExecutingAssembly().Location) },SettingsWidth-58,autoY+18,42,24);
             AutomationProperties.SetName(autoToggle,"开机时启动");
             autoToggle.Click+=delegate { ManageAutoStart(); autoToggle.IsChecked=AutoStart.PointsTo(AutoStart.Current(),Assembly.GetExecutingAssembly().Location); };
+            ToggleRow("","打开 Claude Master 时自动记录","开启后立即记录，关闭详情后继续。",()=>draft.AutoNetworkRecording,v=>draft.AutoNetworkRecording=v);
+            double recordingY=SettingsRowBase("","本次网络记录","尚未记录。",out recordingStatus);
+            recordingStatus.Width=405;
+            pauseRecording=At(settingsCanvas,Action("暂停本次","Btn",null,13),SettingsWidth-212,recordingY+14,92,32);
+            pauseRecording.Click+=delegate { if(networkMonitor!=null)networkMonitor.Pause(); };
+            var recordingDetails=At(settingsCanvas,Action("记录详情","Btn",null,13),SettingsWidth-110,recordingY+14,94,32);
+            recordingDetails.Click+=delegate { ShowNetworkMonitor(); };
+            SyncRecordingStatus();
             ToggleRow("", "恢复启动器上次页面", null, () => draft.RememberPage, v => draft.RememberPage = v);
             ChoiceRow("", "未恢复时的启动页面", new[] { "实例管理", "最近会话", "日志记录", "系统设置", "项目管理" }, LauncherSettings.Pages.Cast<object>().ToArray(), () => draft.StartPage, v => draft.StartPage = (string)v, () => !draft.RememberPage);
             ChoiceRow("", "本地进程状态刷新间隔", new[] { "1 秒", "3 秒", "5 秒" }, LauncherSettings.Intervals.Cast<object>().ToArray(), () => draft.RefreshInterval, v => draft.RefreshInterval = (int)v, null);
@@ -1415,7 +1492,7 @@ namespace ClaudeLauncher {
             tutorialEntry = ButtonRow("\uE897", "使用教程", null, "查看教程", ShowTutorialPicker, out unused);
             AutomationProperties.SetName(tutorialEntry, Appearance.Text("使用教程"));
             SettingsHeader("版本与更新");
-            ValueRow("", "Claude 多开启动器", Updates.DisplayVersion);
+            ValueRow("", "Claude Master", Updates.DisplayVersion);
             ToggleRow("", "允许检查 GitHub 更新", null, () => draft.AllowUpdates, v => draft.AllowUpdates = v);
             update = ButtonRow("", "检查启动器更新", null, "检查更新…", async () => await CheckUpdate(true), out unused);
             SettingsHeader("帮助与诊断");
@@ -1528,7 +1605,9 @@ namespace ClaudeLauncher {
             try { next.Save(settingsPath); }
             catch (Exception error) { Diagnostics.Error("settings_save_error", error); Alert("保存设置失败", error.Message + "\n运行设置保持原样。"); return false; }
             bool languageChanged=settings.Language!=next.Language;
+            bool recordingChanged=settings.AutoNetworkRecording!=next.AutoNetworkRecording;
             settings = next; draft = next.Clone();
+            if(recordingChanged)ApplyRecordingPreference();
             ApplySettings(); SyncSettings();
             settingsFeedback.Text = "设置已保存并生效，仅作用于本地启动器";
             Diagnostics.Write("settings_saved", new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(next.Values()));
@@ -1801,14 +1880,16 @@ namespace ClaudeLauncher {
                 Card card = cards[n];
                 card.Root.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
                 card.Status.Text = state == "未运行" ? "" : state; card.Status.Foreground = B(broken ? "#C9604A" : Ink);
-                card.Status.ToolTip = errors.ContainsKey(n) ? errors[n] : found.Count > 0 ? "主进程 PID：" + String.Join("、", found.Select(x => x.ProcessId)) : Core.DisplayFolder(n);
+                card.Status.ToolTip = errors.ContainsKey(n) ? errors[n] : found.Count > 0 ? "主进程 PID：" + String.Join("、", found.Select(x => x.ProcessId)) : displayFolder(n);
                 card.Dot.Fill = B(dot);
                 // 目录与 Code 配置状态移入卡片悬停提示（SPEC 实例卡片）。
                 LaunchRecord record; launched.TryGetValue(n, out record);
                 string code = healthy ? Core.CodeState(n, instances, record) : "Code 未确认";
                 string codeNote = n == 1 ? "01 沿用默认 Code 配置，与普通终端 CLI 共用。" : code == "Code 已指定" ? "本次启动时已指定独立 Code 配置；尚未验证 Code 的实际写入位置。" :
                     code == "Code 待启动" ? "从启动器启动后才会指定独立 Code 配置。" : "运行中实例的 Code 配置未确认。保存工作后正常退出该 Claude，再从这里启动；不会迁移或删除旧记录。";
-                card.Root.ToolTip = "目录：" + Core.DisplayFolder(n) + "\n" + code + "：" + codeNote;
+                card.Root.ToolTip = "目录：" + displayFolder(n) + "\n" + code + "：" + codeNote;
+                string lastPath;
+                if (networkPaths.TryGetValue(n, out lastPath)) card.Root.ToolTip += "\n" + lastPath;
                 if (visible) { card.Title.Text = DisplayName(n); card.Title.ToolTip = card.Title.Text; }
                 string title = incomplete ? "重试删除" : isChecking ? "检查中" : starting ? "启动中" : found.Count > 0 ? "打开" : hasData ? "启动" : "创建";
                 card.Action.ToolTip = title;
@@ -1970,7 +2051,8 @@ namespace ClaudeLauncher {
             recentRefresh = At(recentPage, Action("刷新", "Btn", "", 14), 664, 56, 108, 44);
             recentRefresh.ToolTip = Appearance.Text("重新读取各账号的会话"); AutomationProperties.SetAutomationId(recentRefresh, "RecentRefresh");
             recentRefresh.Click += async delegate { await LoadRecent(); };
-            var panel = At(recentPage, Panel(16, "#E6FFFDFA"), 36, 124, 736, 502);
+            // 两侧边框在非整数 DPI 下会向上取整，需为十行保留至少 500 DIP。
+            var panel = At(recentPage, Panel(16, "#E6FFFDFA"), 36, 124, 736, 504);
             // 行用模板按需生成（虚拟化），“显示全部”有几千条也只创建看得见的行。
             var row = new FrameworkElementFactory(typeof(ContentControl));
             row.SetBinding(ContentControl.ContentProperty, new System.Windows.Data.Binding(".") { Converter = new RowBuilder { Build = value => RecentRow((SyncSessionRow)value) } });
@@ -2202,6 +2284,7 @@ namespace ClaudeLauncher {
             return healthy;
         }
         void Apply(List<Instance> latest) {
+            networkScanUtc=DateTime.UtcNow;
             processWatch.Refresh(latest.Where(x => x.Number > 0));
             if (DateTime.UtcNow >= nextHeartbeat) { Diagnostics.Write("heartbeat", "accounts=" + latest.Count(x => x.Number > 0)); nextHeartbeat = DateTime.UtcNow.AddSeconds(30); }
             string processState = String.Join(",", latest.OrderBy(x => x.Number).ThenBy(x => x.ProcessId).Select(x => x.Number + ":" + x.ProcessId));
@@ -2210,6 +2293,20 @@ namespace ClaudeLauncher {
                 Diagnostics.Write("account_process_state", processState); lastProcessState = processState;
             }
             instances = latest;
+            foreach (int number in awaitingWindow.Keys.ToArray()) {
+                var attempt=awaitingWindow[number];
+                if(!attempt.Recording) { awaitingWindow.Remove(number);continue; }
+                var rows=latest.Where(x=>x.Number==number).ToList();
+                var target=rows.Count==1 ? rows[0] : null;
+                if (target!=null && target.KnownDesktop && attempt.Receipt.Matches(target) &&
+                    WindowFor(target.ProcessId)!=IntPtr.Zero && Native.SameProcess(target)) {
+                    attempt.Note("created",target);
+                    awaitingWindow.Remove(number);
+                } else if (!pending.ContainsKey(number) || DateTime.UtcNow-attempt.Receipt.Requested>TimeSpan.FromSeconds(35)) {
+                    attempt.Note("unverified");
+                    awaitingWindow.Remove(number);
+                }
+            }
             // 记录的进程退出、PID 变化或出现重复主进程后，不再沿用“已指定”。
             foreach (int number in launched.Keys.ToArray()) {
                 var found = latest.Where(x => x.Number == number).ToList();
@@ -2217,7 +2314,7 @@ namespace ClaudeLauncher {
                 if (!alive && !pending.ContainsKey(number)) launched.Remove(number);
             }
             foreach (int number in pending.Keys.ToArray()) {
-                IntPtr handle = instances.Where(x => x.Number == number).Select(x => Native.WindowFor(x.ProcessId)).FirstOrDefault(x => x != IntPtr.Zero);
+                IntPtr handle = instances.Where(x => x.Number == number).Select(x => WindowFor(x.ProcessId)).FirstOrDefault(x => x != IntPtr.Zero);
                 if (handle != IntPtr.Zero) {
                     pending.Remove(number);
                     // 用户已切到其他应用时，不再抢占焦点。
@@ -2238,7 +2335,9 @@ namespace ClaudeLauncher {
             await Select(number);
         }
         // link：官方新建会话的预填链接（同步会话 · 侧栏分组），随这次打开交给该账号；为空时与平常相同。
-        async Task Select(int number, string link = null) {
+        async Task Select(int number, string link = null, string entryPoint = "window") {
+            var attempt=new ManualOpen(networkMonitor,number,entryPoint);
+            try {
             if (tutorialOverlay != null) return; // 托盘菜单和全局快捷键也不能在引导期间启动账号。
             if (IsBusy(number) || deleting || updating || incompleteDeletes.Contains(number)) return;
             Diagnostics.Write("account_click", "slot=" + number);
@@ -2253,16 +2352,20 @@ namespace ClaudeLauncher {
                     new[] { "直接创建", "进入登录保护", "取消" }, 2, 0);
                 checking.Remove(number);
                 bool ok = await ScanNow();
-                if (choice == 1) { await ProtectAndOpen(number); return; }
-                if (choice != 0) return;
+                if (choice == 1) { await ProtectAndOpen(number,attempt); return; }
+                if (choice != 0) { attempt.Note("cancelled"); return; }
                 failure = ok ? Core.OpeningBlocker(number, 0, instances, loginAccount, Busy()) : scanError;
                 if (failure != null || Core.Running(number, instances)) { Alert("状态已变化，未创建", failure ?? "该账号已在运行，请重新点击。"); return; }
             }
             Instance current = instances.FirstOrDefault(x => x.Number == number);
-            await CheckAndOpen(number, current == null ? 0 : current.ProcessId, create, link);
+            await CheckAndOpen(number, current == null ? 0 : current.ProcessId, create, link,attempt);
+            } finally {
+                if(attempt.Stage=="click") attempt.Note("failed");
+            }
         }
         // 递归存储检查在后台进行；完成后重新扫描，核对 PID 与登录保护状态再操作。
-        async Task CheckAndOpen(int number, int expectedPid, bool create, string link = null) {
+        async Task CheckAndOpen(int number, int expectedPid, bool create, string link, ManualOpen attempt) {
+            if(attempt==null)attempt=new ManualOpen(null,number,null);
             if (IsBusy(number)) return;
             checking.Add(number); errors.Remove(number); Render();
             try {
@@ -2278,7 +2381,7 @@ namespace ClaudeLauncher {
                 if (riskAccepted && !(problem is StorageNotFolderException)) return true;
                 errors[number] = problem.Message; Message("账号 " + Two(number) + "：" + problem.Message, true);
                 if (problem is StorageNotFolderException) { Alert("账号存储隔离检查未通过", problem.Message); return false; }
-                if (Ask("账号存储隔离检查未通过", problem.Message + "\n\n继续可能让账号之间共用数据，登录状态或配置可能互相影响。启动器不会修改这些文件。", new[] { "取消", "仍然继续" }, 0, 0) != 1) return false;
+                if (Ask("账号存储隔离检查未通过", problem.Message + "\n\n继续可能让账号之间共用数据，登录状态或配置可能互相影响。启动器不会修改这些文件。", new[] { "取消", "仍然继续" }, 0, 0) != 1) { attempt.Note("cancelled"); return false; }
                 riskAccepted = true; errors.Remove(number);
                 return true;
             };
@@ -2288,19 +2391,20 @@ namespace ClaudeLauncher {
             failure = Core.OpeningBlocker(number, expectedPid, instances, loginAccount, Busy().Where(n => n != number));
             if (failure != null) { Message("账号 " + Two(number) + "：" + failure, true); Alert("实例或保护状态已变化", failure); return; }
             Instance running = instances.FirstOrDefault(x => x.Number == number);
-            if (running != null) { await Activate(number, running, riskAccepted, link); return; }
+            if (running != null) { await Activate(number, running, riskAccepted, link,attempt); return; }
             if (!create && loginAccount == 0 && !HasData(number)) { Message("账号目录已变化，未创建新目录。请重新点击。", true); return; }
             checking.Add(number); Render();
             Message("正在检测电脑网络环境…", false);
             bool confirmed = false;
             try {
-                List<string> lines = null;
-                bool available = await Task.Run(() => ProxyCheck.Report(out lines));
+                var lines = new List<string>();
+                bool available = localProxyCheck && await Task.Run(() => ProxyCheck.Report(out lines));
                 if (closed) return;
                 string title = available ? "已检测到代理" : "未检测到可用代理";
                 int choice = Ask(title, string.Join("\n", lines) + "\n\n仅检测本机配置，不代表外网连通性。",
                     available ? new[] { "确认启动", "取消" } : new[] { "取消", "仍然启动" }, available ? 1 : 0, 0);
                 confirmed = choice == (available ? 0 : 1);
+                if (!confirmed) attempt.Note("cancelled");
                 if (confirmed) confirmed = await storageCleared();
             } catch (Exception error) { confirmed = false; Alert("启动前检查失败", error.Message); }
             if (!confirmed || closed) return;
@@ -2308,36 +2412,52 @@ namespace ClaudeLauncher {
             failure = Core.OpeningBlocker(number, expectedPid, instances, loginAccount, Busy().Where(n => n != number));
             if (failure != null || Core.Running(number, instances) || deleting || updating) { Alert("状态已变化，未启动", failure ?? "请重新点击账号。"); return; }
             if (!create && loginAccount == 0 && !HasData(number)) { Alert("目录已变化", "请重新点击账号。"); return; }
-            await Launch(number, riskAccepted, link);
+            await Launch(number, riskAccepted, link,attempt);
             } finally { checking.Remove(number); if (!closed) Render(); }
         }
-        async Task Launch(int number, bool riskAccepted, string link = null) {
+        async Task<LaunchRecord> DispatchLaunch(int number,string path,bool riskAccepted,string link,ManualOpen attempt) {
+            DateTimeOffset? dispatched=null;
+            Action request=attempt.Recording ? (Action)(() => dispatched=DateTimeOffset.UtcNow) : null;
+            try { return await Task.Run(() => LaunchProvider(number,path,riskAccepted,link,request)); }
+            finally { if(dispatched.HasValue)attempt.Note("request",null,dispatched); }
+        }
+        async Task Launch(int number, bool riskAccepted, string link, ManualOpen attempt) {
             if (number != 1 && !HasData(number)) SetInitialSync(number, true); // 新账号：就绪后询问一次同步（SPEC 新账号提示）
             pending[number] = DateTime.UtcNow; Render();
             Message("正在启动账号 " + Two(number) + "…", false);
             try {
                 string path = executable;
-                var requested = DateTime.UtcNow;
                 CopyLinkPrompt(link);
-                int pid = await Task.Run(() => link == null ? LaunchProvider(number, path, riskAccepted) : LinkLaunchProvider(number, path, riskAccepted, link));
+                var receipt=await DispatchLaunch(number,path,riskAccepted,link,attempt);
+                attempt.Note("returned",new Instance { ProcessId=receipt.ProcessId, Started=receipt.Started });
+                if(attempt.Recording){
+                    attempt.Receipt=receipt;
+                    awaitingWindow[number]=attempt;
+                }
                 RecordUse(number);
-                if (number != 1) launched[number] = new LaunchRecord { ProcessId = pid, Requested = requested };
+                if (number != 1) launched[number] = receipt;
             } catch (Exception error) {
+                attempt.Note("failed");
                 Diagnostics.Error("account_open_error", error);
                 pending.Remove(number); errors[number] = error.Message;
                 Message("账号 " + Two(number) + " 启动失败：" + error.Message, true);
             }
             if (!closed) Render();
         }
-        async Task Activate(int number, Instance running, bool riskAccepted, string link = null) {
-            IntPtr handle = Native.WindowFor(running.ProcessId);
+        async Task Activate(int number, Instance running, bool riskAccepted, string link, ManualOpen attempt) {
+            IntPtr handle = WindowFor(running.ProcessId);
             if (handle != IntPtr.Zero && link == null) {
                 // SPEC 启动行为：关闭“点击账号时恢复最小化窗口”时，不还原、不切换已最小化的窗口。
                 if (!settings.RestoreMinimized && Native.IsMinimized(handle)) {
                     Message("账号 " + Two(number) + " 的窗口已最小化；按设置未自动恢复，请从任务栏打开。", false);
                     return;
                 }
-                bool focused = Native.Focus(handle);
+                attempt.Note("activate_request",running);
+                bool focused = FocusWindow(handle);
+                if(attempt.Recording) {
+                    if(focused && running.KnownDesktop && ForegroundProcess()==running.ProcessId && Native.SameProcess(running))attempt.Note("activated",running);
+                    else attempt.Note(focused?"unverified":"failed");
+                }
                 if (focused) RecordUse(number);
                 Diagnostics.Write("account_reuse", "slot=" + number + "; pid=" + running.ProcessId + "; focused=" + focused);
                 Message(focused ? "已切回账号 " + Two(number) + "（PID " + running.ProcessId + "），没有重复启动。" : "账号 " + Two(number) + " 已经运行；Windows 未允许切换焦点，请从任务栏打开。", !focused);
@@ -2348,15 +2468,18 @@ namespace ClaudeLauncher {
             try {
                 Diagnostics.Write("account_tray_relaunch", "slot=" + number + "; pid=" + running.ProcessId + "; claude=" + running.Executable);
                 CopyLinkPrompt(link);
-                await Task.Run(() => link == null ? LaunchProvider(number, running.Executable, riskAccepted) : LinkLaunchProvider(number, running.Executable, riskAccepted, link));
+                var forwarder=await DispatchLaunch(number,running.Executable,riskAccepted,link,attempt);
+                attempt.Note("returned",new Instance { ProcessId=forwarder.ProcessId,Started=forwarder.Started });
                 // shortcut: 固定等 5 秒让转交进程退出后复查一次；若出现慢退出的误报，再改为多次复查。
                 await Task.Delay(TimeSpan.FromSeconds(5));
-                var after = await Task.Run(() => Core.Scan());
+                var after = await ScanProvider();
                 if (closed) return;
                 Apply(after);
                 Core.Single(number, after);
+                attempt.Note("unverified",running);
                 RecordUse(number);
             } catch (Exception error) {
+                attempt.Note("failed");
                 Diagnostics.Error("account_open_error", error);
                 pending.Remove(number); errors[number] = error.Message;
                 Message(error.Message, true);
@@ -2422,7 +2545,7 @@ namespace ClaudeLauncher {
             } catch (Exception error) { Message("无法打开目录：" + error.Message, true); }
         }
 
-        async Task ProtectAndOpen(int number) {
+        async Task ProtectAndOpen(int number, ManualOpen attempt) {
             string failure = healthy ? Core.LoginBlocker(number, instances, Busy()) : scanError;
             if (failure != null) { Alert("状态已变化，未进入保护", failure); return; }
             try { LoginProtection.Save(ProfileDeletion.Local, number); }
@@ -2431,7 +2554,7 @@ namespace ClaudeLauncher {
             Diagnostics.Write("login_protection_begin", "slot=" + number);
             Render();
             Instance current = instances.FirstOrDefault(x => x.Number == number);
-            await CheckAndOpen(number, current == null ? 0 : current.ProcessId, !HasData(number));
+            await CheckAndOpen(number, current == null ? 0 : current.ProcessId, !HasData(number),null,attempt);
         }
         async Task EndLogin() {
             if (loginAccount == 0 || checking.Count > 0 || pending.Count > 0) return;

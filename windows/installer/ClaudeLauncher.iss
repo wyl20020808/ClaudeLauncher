@@ -5,10 +5,10 @@
 ; （%APPDATA%\Claude-*、%LOCALAPPDATA%\Claude-Data、商店版 Packages 目录）或启动器日志/状态目录。
 
 #ifndef AppVersion
-  #define AppVersion "1.9.8"
+  #define AppVersion "1.9.9"
 #endif
 #ifndef FileVersion
-  #define FileVersion "1.9.8.0"
+  #define FileVersion "1.9.9.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\artifacts\bin\ClaudeLauncher.exe"
@@ -19,14 +19,14 @@
 
 [Setup]
 AppId={{7E3C2B5A-4F1D-4C8E-9A61-2D5B8E0C6F14}
-AppName=Claude 多开启动器
+AppName=Claude Master
 AppVersion={#AppVersion}
-AppVerName=Claude 多开启动器 {#AppVersion}
+AppVerName=Claude Master {#AppVersion}
 VersionInfoVersion={#FileVersion}
-VersionInfoProductName=Claude 多开启动器
-VersionInfoDescription=Claude 多开启动器安装程序
+VersionInfoProductName=Claude Master
+VersionInfoDescription=Claude Master 安装程序
 DefaultDirName={autopf}\Claude 多开启动器
-DefaultGroupName=Claude 多开启动器
+DefaultGroupName=Claude Master
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ; 与清单 minimumOS 一致。
@@ -36,7 +36,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename=ClaudeLauncherSetup-{#AppVersion}
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\ClaudeLauncher.exe
-UninstallDisplayName=Claude 多开启动器
+UninstallDisplayName=Claude Master
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -53,14 +53,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "ClaudeLauncher.exe"; Flags: ignoreversion
+Source: "{#ExtractFilePath(SourceExe)}ClaudeNetworkObserver.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Claude 多开启动器"; Filename: "{app}\ClaudeLauncher.exe"
-Name: "{group}\卸载 Claude 多开启动器"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Claude 多开启动器"; Filename: "{app}\ClaudeLauncher.exe"; Tasks: desktopicon
+Name: "{group}\Claude Master"; Filename: "{app}\ClaudeLauncher.exe"
+Name: "{group}\卸载 Claude Master"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\Claude Master"; Filename: "{app}\ClaudeLauncher.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\ClaudeLauncher.exe"; Description: "{cm:LaunchProgram,Claude 多开启动器}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ClaudeLauncher.exe"; Description: "{cm:LaunchProgram,Claude Master}"; Flags: nowait postinstall skipifsilent
 ; 应用内更新的静默安装：完成后重新打开启动器。
 
 
@@ -75,7 +76,6 @@ Type: files; Name: "{app}\ClaudeLauncher.exe.failed-*.exe"
 // 只关闭启动器本身（按 PID 核对窗口后发送退出消息与 WM_CLOSE），不结束任何进程，不涉及 Claude。
 const
   AppKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E3C2B5A-4F1D-4C8E-9A61-2D5B8E0C6F14}_is1';
-  LauncherTitle = 'Claude 多开启动器';
   WM_CLOSE = $0010;
 
 var
@@ -108,7 +108,7 @@ begin
 end;
 
 // 新版启动器关闭窗口只会隐藏到通知区域，需发送专用退出消息；同时发 WM_CLOSE 兼容旧版本。
-procedure CloseLauncherWindows(Ids: String);
+procedure CloseWindowsWithTitle(Ids, LauncherTitle: String);
 var
   Wnd: HWND;
   Pid: DWORD;
@@ -125,6 +125,12 @@ begin
     end;
     Wnd := FindWindowEx(0, Wnd, 0, LauncherTitle);
   end;
+end;
+
+procedure CloseLauncherWindows(Ids: String);
+begin
+  CloseWindowsWithTitle(Ids, 'Claude Master');
+  CloseWindowsWithTitle(Ids, 'Claude 多开启动器');
 end;
 
 function RelaunchRequested(): Boolean;

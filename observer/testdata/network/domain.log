@@ -1,0 +1,4 @@
+2026-11-28T04:00:02Z [TCP] 127.0.0.1:52001 --> hidden-domain.claude.ai:443 using BrowserNode
+2026-11-28T04:00:02Z [TCP] 127.0.0.1:51002 --> api.claude.ai:443 match Match using DIRECT
+2026-11-28T04:00:02Z [TCP] 127.0.0.1:53002 --> short-lived.claude.ai:443 using SharedNode
+2026-11-28T04:00:02Z [TCP] dial SharedNode (match Domain/a) 127.0.0.1:51001 --> api.anthropic.com:443 error: SYNTHETIC_TEST_SECRET

@@ -42,7 +42,7 @@ namespace ClaudeLauncher {
             string name = Path.GetFileName(normal);
             string drive = normal.Length >= 2 && normal[1] == ':' ? normal.Substring(0, 2).ToUpperInvariant() : "";
             if (normal.Length <= 3) return drive + "\\";
-            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
+            string user = KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
             if (String.Equals(normal, user, StringComparison.OrdinalIgnoreCase)) return "%USERPROFILE%";
             return (drive.Length > 0 ? drive + "\\…\\" : "…\\") + name;
         }

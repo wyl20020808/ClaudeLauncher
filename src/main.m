@@ -15,6 +15,7 @@
 #import "UsageHistory.h"
 #import "Settings.h"
 #import "ProxyCheck.h"
+#import "NetworkMonitor.h"
 #import "Handoff.h"
 #import "SessionSync.h"
 #import "ConfigSync.h"
@@ -442,27 +443,52 @@ static NSString *LocalDisplayName(NSString *file) {
     NSString *name = [account isKindOfClass:NSDictionary.class] ? ValidatedAccountName(account[@"displayName"]) : nil;
     return name.length ? name : nil;
 }
+// The kernel returns argv and an environment tail in one buffer. Materialize
+// only profile/type switches, then scrub the buffer.
+static NSArray<NSString *> *ProfileArguments(const char *buffer, size_t length) {
+    if (length<sizeof(int)) return nil;
+    int argc=0; memcpy(&argc,buffer,sizeof(argc));
+    const char *p=buffer+sizeof(argc), *end=buffer+length;
+    while (p<end && *p) p++;
+    while (p<end && !*p) p++;
+    NSMutableArray *args=[NSMutableArray arrayWithObject:@"Claude"];
+    BOOL needPath=NO;
+    int i=0;
+    for (; i<argc && p<end; i++) {
+        size_t n=strnlen(p,(size_t)(end-p));
+        if (p+n==end) return nil;
+        if (i>0) {
+            if (needPath || !strncmp(p,"--user-data-dir=",16)) {
+                // Reject a missing/relative directory without materializing its contents.
+                BOOL absolute=needPath ? p[0]=='/' : p[16]=='/';
+                NSString *arg=absolute ? [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] :
+                    (needPath ? @"" : @"--user-data-dir=");
+                if (!arg) return nil;
+                [args addObject:arg]; needPath=NO;
+            } else if (!strcmp(p,"--user-data-dir")) {
+                [args addObject:@"--user-data-dir"]; needPath=YES;
+            } else if (!strcmp(p,"--type") || !strncmp(p,"--type=",7)) {
+                [args addObject:@"--type"];
+            }
+        }
+        p+=n+1;
+    }
+    return argc>0 && i==argc ? args : nil;
+}
 static NSArray<NSString *> *Arguments(pid_t pid) {
     int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
     size_t length = 0;
     if (sysctl(mib, 3, NULL, &length, NULL, 0) != 0 || length < sizeof(int)) return nil;
     char *buffer = calloc(1, length);
     if (!buffer) return nil;
-    if (sysctl(mib, 3, buffer, &length, NULL, 0) != 0) { free(buffer); return nil; }
-    int argc = 0; memcpy(&argc, buffer, sizeof(argc));
-    char *p = buffer + sizeof(argc), *end = buffer + length;
-    while (p < end && *p) p++; // Skip the kernel's executable path.
-    while (p < end && !*p) p++;
-    NSMutableArray *args = [NSMutableArray array];
-    for (int i = 0; i < argc && p < end; i++) {
-        size_t count = strnlen(p, (size_t)(end-p));
-        if (p + count == end) break;
-        NSString *arg = [[NSString alloc] initWithBytes:p length:count encoding:NSUTF8StringEncoding];
-        if (!arg) break;
-        [args addObject:arg]; p += count + 1;
-    }
-    free(buffer); // Never parse or retain the environment following argv.
-    return args.count == (NSUInteger)argc && argc > 0 ? args : nil;
+    size_t capacity=length;
+    NSArray *args=nil;
+    if (sysctl(mib,3,buffer,&length,NULL,0)==0 && length<=capacity)
+        args=ProfileArguments(buffer,length);
+    volatile char *clear=buffer;
+    for (size_t i=0;i<capacity;i++) clear[i]=0;
+    free(buffer);
+    return args;
 }
 static NSInteger AccountForArguments(NSArray<NSString *> *args) {
     NSString *path = nil;
@@ -486,6 +512,19 @@ static BOOL IsMainExecutable(NSString *path) {
         if ([Canonical(path) isEqual:Canonical([root stringByAppendingPathComponent:@"Contents/MacOS/Claude"])]) return YES;
     }
     return NO;
+}
+// Recheck birth around the reads so argv and path cannot come from a recycled PID.
+static NSDictionary *MonitorIdentity(NSInteger account, pid_t pid) {
+    struct proc_bsdinfo before={0}, after={0};
+    char path[PROC_PIDPATHINFO_MAXSIZE]={0};
+    if (pid<=0 || proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&before,sizeof(before))!=sizeof(before) ||
+        proc_pidpath(pid,path,sizeof(path))<=0 || !IsMainExecutable(@(path))) return nil;
+    NSArray *args=Arguments(pid);
+    if (!args.count || AccountForArguments(args)!=account ||
+        proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&after,sizeof(after))!=sizeof(after) ||
+        before.pbi_start_tvsec!=after.pbi_start_tvsec || before.pbi_start_tvusec!=after.pbi_start_tvusec) return nil;
+    return @{@"pid":@(pid), @"account":@(account), @"image":@(path),
+             @"born":@(before.pbi_start_tvsec*1000 + before.pbi_start_tvusec/1000)};
 }
 static NSDictionary<NSNumber *, NSArray<NSNumber *> *> *Scan(NSString **failure) {
     int capacity = proc_listallpids(NULL, 0);
@@ -1244,8 +1283,13 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
 @property BOOL headless;         // --update-test: no dialogs, accept the offered update, print results.
 @property BOOL testCancel;       // --update-test --allow-updates --cancel: cancel as soon as download progress arrives.
 @property NSStatusItem *statusItem;
+@property (strong) NetworkMonitor *networkMonitor;
+@property (strong) NSDate *networkScanDate;
+@property (strong) NSMutableDictionary<NSNumber *,NSString *> *networkPaths;
 @property NSString *lastLogged;
 @property NSTextField *accessibilityStatus;
+@property NSTextField *recordingStatus;
+@property NSButton *pauseRecordingButton;
 @property CGFloat settingsY; // Layout cursor while renderSettings stacks groups and rows.
 @property Canvas *settingsGroup;
 @property NSTextField *message;
@@ -1333,6 +1377,7 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
     [self makeWindow]; [self applySettings];
     if ([self.settings[@"showUsageHistory"] boolValue]) self.savedUsageInterface = LoadedUsageInterface([self.preferences objectForKey:@"usageInterfaceObservations"],NSDate.date);
     [self refresh]; [self show:nil];
+    if ([self.settings[@"autoNetworkRecording"] boolValue]) [[self ensureNetworkMonitor] setAutomaticRecording:YES];
     // Local text only: recomputes countdowns from already observed values, never reads Claude.
     self.countdownTimer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tickCountdowns) userInfo:nil repeats:YES];
     self.countdownTimer.tolerance = 0.2;
@@ -1746,6 +1791,31 @@ static NSString *ClaudeBundlePath(void) {
         if ([NSFileManager.defaultManager isExecutableFileAtPath:[path stringByAppendingPathComponent:@"Contents/MacOS/Claude"]]) return path;
     return nil;
 }
+// The OS call accepts only inputs of the manual launch flow. Observation and
+// its result never supply arguments, an environment override, or a retry.
+static void SubmitManualLaunch(NSWorkspace *workspace, NSString *bundlePath, NSInteger account,
+                               NSString *codeConfig, NSString *link, NetworkMonitor *monitor, NSDictionary *attempt,
+                               void (^completion)(NSRunningApplication *, NSError *)) {
+    NSWorkspaceOpenConfiguration *config=[NSWorkspaceOpenConfiguration configuration];
+    config.createsNewApplicationInstance=YES; config.activates=YES;
+    config.arguments=account==1 ? @[] : @[[@"--user-data-dir=" stringByAppendingString:ProfilePath(account)]];
+    if (link) config.arguments=[config.arguments arrayByAddingObject:link];
+    if (codeConfig) config.environment=@{@"CLAUDE_CONFIG_DIR":codeConfig};
+    // LaunchServices inherits the caller's environment. Account 01 must not
+    // inherit a shell's CLAUDE_CONFIG_DIR for another account.
+    unsetenv("CLAUDE_CONFIG_DIR");
+    [monitor recordLaunch:attempt stage:@"request" identity:nil];
+    [workspace openApplicationAtURL:[NSURL fileURLWithPath:bundlePath] configuration:config completionHandler:completion];
+}
+static BOOL SubmitManualActivation(NSRunningApplication *app, NSApplication *host,
+                                   NetworkMonitor *monitor, NSDictionary *attempt, NSDictionary *identity) {
+    [monitor recordLaunch:attempt stage:@"activate_request" identity:identity];
+    if (@available(macOS 14.0, *)) {
+        [host yieldActivationToApplication:app];
+        return [app activateFromApplication:NSRunningApplication.currentApplication options:NSApplicationActivateAllWindows];
+    }
+    return [app activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+}
 // Read from disk each time (NSBundle caches Info.plist); nil while an update is swapping the bundle.
 static NSString *ClaudeVersion(void) {
     NSString *path = ClaudeBundlePath();
@@ -2118,7 +2188,7 @@ static void TestInitialSync(void) {
     NSString *instruction = SidebarGroupInstruction(grouped), *open = [NSString stringWithFormat:L(@"打开账号 %02ld"),(long)to];
     if (!instruction) {
         [done addButtonWithTitle:open]; [done addButtonWithTitle:L(@"完成")];
-        if ([done runModal] == NSAlertFirstButtonReturn) [self selectAccount:self.buttons[to-1]];
+        if ([done runModal] == NSAlertFirstButtonReturn) [self openFromEntry:@"sync" button:self.buttons[to-1] prepare:nil];
         return;
     }
     NSMutableArray *names = [NSMutableArray array], *ids = [NSMutableArray array];
@@ -2132,7 +2202,7 @@ static void TestInitialSync(void) {
     done.informativeText = [done.informativeText stringByAppendingFormat:@"\n\n%@",L(@"指令同时会复制到剪贴板。账号启动较慢时输入框可能是空的，粘贴即可。")];
     [done addButtonWithTitle:L(@"打开并建分组")]; [done addButtonWithTitle:[NSString stringWithFormat:L(@"只打开账号 %@"),[NSString stringWithFormat:@"%02ld",(long)to]]]; [done addButtonWithTitle:L(@"完成")];
     NSModalResponse choice = [done runModal];
-    if (choice == NSAlertSecondButtonReturn) { [self selectAccount:self.buttons[to-1]]; return; }
+    if (choice == NSAlertSecondButtonReturn) { [self openFromEntry:@"sync" button:self.buttons[to-1] prepare:nil]; return; }
     if (choice != NSAlertFirstButtonReturn) return;
     NSString *link = SidebarNewSessionLink(instruction,folder);
     [self addLog:[NSString stringWithFormat:L(@"会话同步：账号 %02ld 分组指令 %lu 组、%lu 条，%@"),(long)to,(unsigned long)names.count,(unsigned long)ids.count,link ? L(@"预填") : L(@"复制到剪贴板")]];
@@ -2140,11 +2210,11 @@ static void TestInitialSync(void) {
         [NSPasteboard.generalPasteboard clearContents];
         BOOL copied = [NSPasteboard.generalPasteboard setString:instruction forType:NSPasteboardTypeString];
         [self alert:L(@"指令太长，不能自动填入") detail:copied ? L(@"分组指令已复制到剪贴板。打开账号后，新建一个 Code 会话，粘贴、检查后自己发送。") : L(@"无法复制到剪贴板。请减少一次同步的会话数量后再试。")];
-        if (copied) [self selectAccount:self.buttons[to-1]];
+        if (copied) [self openFromEntry:@"sync" button:self.buttons[to-1] prepare:nil];
         return;
     }
     // Consumed right where the account is launched or activated, so a cancelled open never leaves it for a later click.
-    [self selectAccount:self.buttons[to-1] prepare:^BOOL{ self.launchLink = link; self.launchPrompt = instruction; return YES; }];
+    [self openFromEntry:@"sync" button:self.buttons[to-1] prepare:^BOOL{ self.launchLink = link; self.launchPrompt = instruction; return YES; }];
 }
 - (void)addProject:(id)sender {
     if (!self.projectStore.writable) return;
@@ -2321,6 +2391,7 @@ static void TestInitialSync(void) {
         NSArray *columns = @[@[L(@"时间"),@20],@[L(@"级别"),@194],@[L(@"实例"),@294],@[L(@"事件内容"),@414]];
         for (NSArray *column in columns) [column[0] drawAtPoint:NSMakePoint(37+[column[1] doubleValue],192) withAttributes:head];
     };
+    [page addSubview:[self toolButton:L(@"网络记录…") symbol:@"network" frame:NSMakeRect(357,56,133,44) action:@selector(openNetworkMonitor:)]];
     [page addSubview:[self toolButton:L(@"导出日志") symbol:@"square.and.arrow.down" frame:NSMakeRect(502,56,128,44) action:@selector(exportLogs:)]];
     [page addSubview:[self toolButton:L(@"清空日志") symbol:@"trash" frame:NSMakeRect(640,56,132,44) action:@selector(clearLogs:)]];
     self.logPeriod = [self logFilter:@[L(@"最近 7 天"),L(@"最近 24 小时"),L(@"最近 1 小时"),L(@"最近 5 分钟"),L(@"本次运行"),L(@"全部时间")] box:period icon:@"calendar" label:L(@"日志时间范围") page:page];
@@ -2472,12 +2543,13 @@ static void TestInitialSync(void) {
     NSRect frame = self.settingsGroup.frame; frame.size.height += 60; self.settingsGroup.frame = frame;
     self.settingsY += 60; return y;
 }
-- (void)settingToggle:(NSString *)key title:(NSString *)title detail:(NSString *)detail icon:(NSString *)icon {
-    CGFloat y = [self settingsRow:title detail:detail icon:icon detailLabel:nil];
+- (NSTextField *)settingToggle:(NSString *)key title:(NSString *)title detail:(NSString *)detail icon:(NSString *)icon {
+    NSTextField *label=nil;
+    CGFloat y = [self settingsRow:title detail:detail icon:icon detailLabel:&label];
     ToggleSwitch *toggle = [ToggleSwitch buttonWithTitle:title target:self action:@selector(settingChanged:)];
     [toggle setButtonType:NSButtonTypeSwitch]; toggle.bordered = NO;
     toggle.identifier = key; toggle.state = [self.settingsDraft[key] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
-    toggle.frame = NSMakeRect(696-16-42,y+18,42,24); [self.settingsContent addSubview:toggle];
+    toggle.frame = NSMakeRect(696-16-42,y+18,42,24); [self.settingsContent addSubview:toggle];return label;
 }
 - (void)settingChoice:(NSString *)key title:(NSString *)title choices:(NSArray *)titles values:(NSArray *)values icon:(NSString *)icon {
     CGFloat y = [self settingsRow:title detail:nil icon:icon detailLabel:nil];
@@ -2496,7 +2568,7 @@ static void TestInitialSync(void) {
 }
 - (void)renderSettings {
     for (NSView *view in self.settingsContent.subviews.copy) [view removeFromSuperview];
-    self.accessibilityStatus = nil; self.settingsY = 0; self.settingsGroup = nil;
+    self.accessibilityStatus = nil; self.recordingStatus=nil; self.pauseRecordingButton=nil; self.settingsY = 0; self.settingsGroup = nil;
     for (ActionButton *tab in self.settingsTabs) { tab.primary = tab.tag == self.settingsSection; tab.needsDisplay = YES; }
     switch (self.settingsSection) {
         case 0:
@@ -2515,6 +2587,13 @@ static void TestInitialSync(void) {
                 toggle.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
                 toggle.frame = NSMakeRect(696-16-42,y+18,42,24); [self.settingsContent addSubview:toggle];
             } else [self settingsAction:L(@"管理登录启动…") action:@selector(manageLoginItem:) title:L(@"登录时启动") detail:[self loginItemDescription] icon:@"power"];
+            self.recordingStatus=[self settingToggle:@"autoNetworkRecording" title:L(@"打开 Claude Master 时自动记录") detail:L(@"尚未记录。") icon:@"timer"];
+            self.recordingStatus.frameSize=NSMakeSize(340,17);
+            self.recordingStatus.lineBreakMode=NSLineBreakByTruncatingTail;
+            self.pauseRecordingButton=[self toolButton:L(@"暂停本次") symbol:nil frame:NSMakeRect(422,self.settingsY-46,92,32) action:@selector(pauseNetworkRecording:)];
+            [self.settingsContent addSubview:self.pauseRecordingButton];
+            [self.settingsContent addSubview:[self toolButton:L(@"记录详情") symbol:nil frame:NSMakeRect(524,self.settingsY-46,92,32) action:@selector(openNetworkMonitor:)]];
+            [self updateNetworkSettings];
             [self settingToggle:@"rememberPage" title:L(@"恢复启动器上次页面") detail:nil icon:@"arrow.uturn.backward"];
             [self settingChoice:@"startPage" title:L(@"未恢复时的启动页面") choices:@[L(@"实例管理"),L(@"最近会话"),L(@"项目管理"),L(@"日志记录"),L(@"系统设置")] values:@[@0,@1,@2,@3,@4] icon:@"house"];
             [self settingChoice:@"refreshInterval" title:L(@"本地进程状态刷新间隔") choices:@[L(@"1 秒"),L(@"3 秒"),L(@"5 秒")] values:@[@1,@3,@5] icon:@"arrow.clockwise"];
@@ -2574,7 +2653,12 @@ static void TestInitialSync(void) {
         if (previous) [self.preferences setObject:previous forKey:@"localSettings"]; else [self.preferences removeObjectForKey:@"localSettings"];
         [self alert:L(@"保存设置失败") detail:L(@"本机偏好未能写入，运行设置保持原样，请稍后重试。")]; return NO;
     }
+    BOOL recordingChanged=[self.settings[@"autoNetworkRecording"] boolValue]!=[next[@"autoNetworkRecording"] boolValue];
     self.settings = next; self.settingsDraft = next.mutableCopy; [self applySettings]; [self renderSettings];
+    if(recordingChanged){
+        if([next[@"autoNetworkRecording"] boolValue])[[self ensureNetworkMonitor] setAutomaticRecording:YES];
+        else [self.networkMonitor setAutomaticRecording:NO];
+    }
     self.settingsFeedback.stringValue = L(@"设置已保存并生效，仅作用于本地启动器"); [self addLog:L(@"本地设置已保存")];
     // The interface is built once per run, so a language change takes effect after the launcher reopens.
     if (([next[@"language"] integerValue] == 1) != UIEnglish && !self.snapshotMode) {
@@ -2656,7 +2740,8 @@ static void TestInitialSync(void) {
 - (void)exportSettings:(id)sender {
     NSSavePanel *panel = NSSavePanel.savePanel; panel.nameFieldStringValue = L(@"启动器设置.json");
     if ([panel runModal] != NSModalResponseOK) return;
-    NSError *error = nil; NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"settings":self.settings} options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
+    NSMutableDictionary *exported=self.settings.mutableCopy; [exported removeObjectForKey:@"autoNetworkRecording"];
+    NSError *error = nil; NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"settings":exported} options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
     if (!data || ![data writeToURL:panel.URL options:NSDataWritingAtomic error:&error]) [self alert:L(@"导出失败") detail:error.localizedDescription ?: L(@"无法写入目标文件。")];
     else self.settingsFeedback.stringValue = L(@"已导出保存的设置，不含账号或凭据");
 }
@@ -3046,7 +3131,7 @@ static NSString *SupportSummary(NSDictionary *result) {
 - (void)makeWindow {
     [self applyTheme];
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1080,720) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = L(@"Claude 多开启动器"); self.window.titlebarAppearsTransparent = YES; self.window.titleVisibility = NSWindowTitleHidden;
+    self.window.title = @"Claude Master"; self.window.titlebarAppearsTransparent = YES; self.window.titleVisibility = NSWindowTitleHidden;
     self.window.movableByWindowBackground = YES; self.window.delegate = self; self.window.releasedWhenClosed = NO; [self.window center];
     NSColor *paper = Hex(0xFAF6F0), *ink = Hex(0x2B2622), *muted = Hex(0x6E655C);
     Canvas *root = [[Canvas alloc] initWithFrame:NSMakeRect(0,0,1080,720)];
@@ -3074,7 +3159,7 @@ static NSString *SupportSummary(NSDictionary *result) {
     [root addSubview:sidebar]; self.sidebar = sidebar;
     NSImageView *logo = [[NSImageView alloc] initWithFrame:NSMakeRect(32,54,58,58)]; logo.image = icon; [sidebar addSubview:logo];
     [sidebar addSubview:Text(@"Claude", NSMakeRect(98,48,170,48), SerifFont(40), ink)];
-    [sidebar addSubview:Text(L(@"多开启动器"), NSMakeRect(100,96,160,24), [NSFont systemFontOfSize:17 weight:NSFontWeightMedium], ink)];
+    [sidebar addSubview:Text(@"Master", NSMakeRect(100,96,160,24), [NSFont systemFontOfSize:17 weight:NSFontWeightMedium], ink)];
     NSTextField *edition = Text(@"", NSMakeRect(101,124,170,14), [NSFont systemFontOfSize:9], muted);
     edition.attributedStringValue = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"DESKTOP · V%@",[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"DEV"] attributes:@{NSKernAttributeName:@2,NSFontAttributeName:[NSFont systemFontOfSize:9],NSForegroundColorAttributeName:muted}];
     [sidebar addSubview:edition];
@@ -3140,10 +3225,11 @@ static NSString *SupportSummary(NSDictionary *result) {
     [self showPage:self.page];
     NSMenu *menu = [NSMenu new]; NSMenuItem *appItem = [NSMenuItem new]; [menu addItem:appItem];
     NSMenu *appMenu = [NSMenu new]; appItem.submenu = appMenu;
+    [appMenu addItemWithTitle:L(@"网络记录…") action:@selector(openNetworkMonitor:) keyEquivalent:@""].target=self;
     NSMenuItem *show = [appMenu addItemWithTitle:L(@"显示账号窗口") action:@selector(show:) keyEquivalent:@""]; show.target = self;
     NSMenuItem *update = [appMenu addItemWithTitle:L(@"检查更新…") action:@selector(checkForUpdates:) keyEquivalent:@""]; update.target = self;
     [appMenu addItem:NSMenuItem.separatorItem];
-    [appMenu addItemWithTitle:L(@"退出 Claude 启动器") action:@selector(terminate:) keyEquivalent:@"q"];
+    [appMenu addItemWithTitle:L(@"退出 Claude Master") action:@selector(terminate:) keyEquivalent:@"q"];
     NSMenuItem *accountsItem = [NSMenuItem new]; [menu addItem:accountsItem];
     NSMenu *accountsMenu = [[NSMenu alloc] initWithTitle:L(@"账号")]; accountsItem.submenu = accountsMenu;
     for (NSInteger n = 1; n <= 10; n++) {
@@ -3325,12 +3411,46 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
     self.message.stringValue = text; [self addLog:text]; [self showLocalNotice:text];
 }
 // Menu-bar item (SPEC 常驻图标). Uses the bundled resources/icon/menubar.png template, with an SF Symbol fallback.
+- (NetworkMonitor *)ensureNetworkMonitor {
+    if (!self.networkMonitor) {
+        __weak Launcher *weak=self;
+        self.networkPaths=[NSMutableDictionary dictionary];
+        self.networkMonitor=[[NetworkMonitor alloc] initWithInstances:^NSArray *{
+            Launcher *launcher=weak; NSTimeInterval age=-launcher.networkScanDate.timeIntervalSinceNow;
+            if(!launcher || !launcher.networkScanDate || age<0 || age>15 || launcher.scanError || !launcher.processes) return nil;
+            NSMutableArray *roots=[NSMutableArray array];
+            for(NSNumber *number in launcher.processes){
+                NSArray *pids=launcher.processes[number]; if(number.integerValue<1 || number.integerValue>10 || pids.count!=1)continue;
+                NSDictionary *identity=MonitorIdentity(number.integerValue,[pids.firstObject intValue]);
+                if(identity)[roots addObject:identity];
+            }
+            return roots;
+        } onEvent:^(NSInteger n,NSString *text,BOOL alert){
+            Launcher *launcher=weak;
+            if(n>0 && n<=10)launcher.networkPaths[@(n)]=text;
+            if(alert){launcher.statusItem.button.title=@"!";launcher.statusItem.button.toolTip=text;}
+        } preferences:self.preferences];
+    }
+    return self.networkMonitor;
+}
+- (void)openNetworkMonitor:(id)sender {
+    [self ensureNetworkMonitor];
+    self.statusItem.button.title=@"";
+    [self.networkMonitor showWindow:nil];[self.networkMonitor.window makeKeyAndOrderFront:nil];
+}
+- (void)updateNetworkSettings {
+    if (!self.recordingStatus) return;
+    NSString *text=self.networkMonitor.recordingStatus ?: L(@"尚未记录。");
+    self.recordingStatus.stringValue=text;self.recordingStatus.toolTip=text;
+    self.pauseRecordingButton.enabled=self.networkMonitor.canPauseRecording;
+}
+- (void)pauseNetworkRecording:(id)sender { [self.networkMonitor pauseRecording]; [self updateNetworkSettings]; }
 - (void)makeStatusItem {
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSString *path = [NSBundle.mainBundle pathForResource:@"menubar" ofType:@"png"];
-    NSImage *image = path ? [[NSImage alloc] initWithContentsOfFile:path] : [NSImage imageWithSystemSymbolName:@"square.stack.3d.up" accessibilityDescription:L(@"Claude 多开启动器")];
+    NSImage *image = path ? [[NSImage alloc] initWithContentsOfFile:path] : [NSImage imageWithSystemSymbolName:@"square.stack.3d.up" accessibilityDescription:@"Claude Master"];
     image.size = NSMakeSize(18,18); image.template = YES;
-    self.statusItem.button.image = image; self.statusItem.button.toolTip = L(@"Claude 多开启动器");
+    self.statusItem.button.image = image; self.statusItem.button.toolTip = @"Claude Master";
     NSMenu *menu = [NSMenu new]; menu.delegate = self; menu.autoenablesItems = NO;
     self.statusItem.menu = menu;
 }
@@ -3351,9 +3471,10 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
     if (!shown && !self.scanError) [menu addItemWithTitle:L(@"本机还没有账号") action:nil keyEquivalent:@""].enabled = NO;
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *update = [menu addItemWithTitle:L(@"检查更新…") action:@selector(checkForUpdates:) keyEquivalent:@""]; update.target = self;
+    [menu addItemWithTitle:L(self.networkMonitor.recording?@"网络记录中…":@"网络记录…") action:@selector(openNetworkMonitor:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:L(@"退出启动器") action:@selector(terminate:) keyEquivalent:@""];
 }
-- (void)openFromMenu:(NSMenuItem *)item { [self selectAccount:self.buttons[item.tag-1]]; }
+- (void)openFromMenu:(NSMenuItem *)item { [self openFromEntry:@"menu" button:self.buttons[item.tag-1] prepare:nil]; }
 // Shortcut items only open accounts that already exist; creating one stays an explicit button action.
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action != @selector(openFromMenu:) || item.tag < 1 || item.tag > 10 || item.menu == self.statusItem.menu) return YES;
@@ -3364,7 +3485,7 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
     if (account < 1 || account > 10) return;
     if (self.cards[account-1].hidden) { self.message.stringValue = [NSString stringWithFormat:L(@"全局快捷键：账号 %02ld 尚未创建。"),(long)account]; return; }
     if (!self.processes[@(account)].count) [self show:nil]; // A new launch shows the environment dialog; keep it in front.
-    [self selectAccount:self.buttons[account-1]];
+    [self openFromEntry:@"hotkey" button:self.buttons[account-1] prepare:nil];
 }
 static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *context) {
     EventHotKeyID hotKey; GetEventParameter(event,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(hotKey),NULL,&hotKey);
@@ -3392,12 +3513,13 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *co
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible { [self show:nil]; return YES; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    [self.networkMonitor finish];
     return NSTerminateNow;
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return ![self.settings[@"closeToBackground"] boolValue]; }
 - (void)refresh {
     NSString *failure = nil; NSDictionary *snapshot = Scan(&failure);
-    self.scanError = failure; if (snapshot) self.processes = snapshot;
+    self.scanError = failure; if (snapshot) {self.processes=snapshot;self.networkScanDate=NSDate.date;}
     self.endLoginButton.enabled = self.loginAccount != 0 && !self.checking.count && !self.starting.count;
     self.endLoginButton.hidden = self.loginAccount == 0;
     for (NSInteger n = 1; n <= 10; n++) {
@@ -3408,6 +3530,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *co
         if (!failure && !knownLaunch) [self.configuredApps removeObjectForKey:key];
         NSString *codeNote = n == 1 ? L(@"01 沿用默认 Code 配置，与普通终端 CLI 共用。") : knownLaunch ? L(@"本次启动时已指定独立 Code 配置；尚未验证 Code 的实际写入位置。") : L(@"运行中实例的 Code 配置未确认。保存工作后正常退出该 Claude，再从这里启动；不会迁移或删除旧记录。");
         self.cards[n-1].toolTip = [NSString stringWithFormat:@"%@\n%@\n%@",ProfilePath(n),CodeStatus(n,pids.count > 0,knownLaunch),codeNote];
+        if(self.networkPaths[key]) self.cards[n-1].toolTip=[self.cards[n-1].toolTip stringByAppendingFormat:@"\n%@",self.networkPaths[key]];
         NSDate *since = self.starting[key];
         BOOL launchPending = [self.pendingLaunches containsObject:key];
         if (since && !launchPending && pids.count && VisibleWindow([pids.firstObject intValue])) { [self.starting removeObjectForKey:key]; since = nil; }
@@ -3461,6 +3584,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *co
     }
     if (self.page == 3) [self reloadLogs];
     [self syncUsagePopoverObservers]; // Registration only: never reads quota controls or organization files on a timer.
+    [self updateNetworkSettings];
     [self updateUsageCards];
     [self.tutorialOverlay relayout]; // An account appearing or quitting moves the cards under the highlight.
     [self offerInitialSyncIfReady];
@@ -3495,7 +3619,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *co
 }
 // The tour only points at real controls: the overlay takes every click and shortcut, so nothing starts or changes.
 - (NSArray<NSDictionary *> *)tutorialStepList {
-    NSMutableArray *steps = [NSMutableArray arrayWithObject:@{@"title":L(@"欢迎使用 Claude 启动器"),@"body":L(@"用 1 分钟认识账号、项目、同步会话和最近会话。引导期间不会启动账号，也不会改动任何数据。"),@"page":@0,@"targets":@[]}];
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:@{@"title":L(@"欢迎使用 Claude Master"),@"body":L(@"用 1 分钟认识账号、项目、同步会话和最近会话。引导期间不会启动账号，也不会改动任何数据。"),@"page":@0,@"targets":@[]}];
     for (AccountCard *card in self.cards) if (!card.hidden) {
         [steps addObject:@{@"title":L(@"启动或切换账号"),@"body":L(@"每个账号一张卡片。点击整张卡片：没运行时启动，运行中切到它的窗口。“···”里可以关闭或删除。各账号的登录和会话相互独立。"),@"page":@0,@"targets":@[card.button]}];
         break;
@@ -3749,8 +3873,11 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
 }
 // allowRisk: launching warns and lets the user continue; deletion keeps stopping on any failure.
 - (void)checkAccount:(NSInteger)account allowRisk:(BOOL)allowRisk completion:(void (^)(void))completion {
+    [self checkAccount:account allowRisk:allowRisk abandoned:nil completion:completion];
+}
+- (void)checkAccount:(NSInteger)account allowRisk:(BOOL)allowRisk abandoned:(void (^)(NSString *))abandoned completion:(void (^)(void))completion {
     NSNumber *key = @(account);
-    if (account < 1 || account > 10 || [self.checking containsObject:key] || self.starting[key]) return;
+    if (account < 1 || account > 10 || [self.checking containsObject:key] || self.starting[key]) { if(abandoned)abandoned(@"failed"); return; }
     [self.checking addObject:key]; [self.errors removeObjectForKey:key]; [self.storageRiskAccepted removeObject:key]; [self refresh];
     ValidateProfileAsync(ProfilePath(account), ^(NSString *failure) {
         if (failure) {
@@ -3765,7 +3892,7 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
             [warning addButtonWithTitle:L(@"取消")]; [warning addButtonWithTitle:L(@"仍然继续")];
             BOOL proceed = [warning runModal] == NSAlertSecondButtonReturn;
             [self.checking removeObject:key];
-            if (!proceed) { [self refresh]; return; }
+            if (!proceed) { if(abandoned)abandoned(@"cancelled"); [self refresh]; return; }
             [self.storageRiskAccepted addObject:key];
         } else [self.checking removeObject:key];
         completion();
@@ -3805,25 +3932,21 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
     if (pids.count > 1) return L(@"同一目录发现多个主进程，未激活或结束任何实例。请自行检查 Claude 窗口。");
     return nil;
 }
-- (void)protectAndOpen:(NSInteger)account {
-    [self protectAndOpen:account prepare:nil];
-}
-- (void)protectAndOpen:(NSInteger)account prepare:(BOOL (^)(void))prepare {
-    NSString *failure = [self loginBlocker:account];
-    if (failure) { [self alert:L(@"状态已变化，未进入保护") detail:failure]; return; }
-    self.loginAccount = account;
-    [NSUserDefaults.standardUserDefaults setInteger:account forKey:@"loginProtectionAccount"];
-    [self selectAccount:self.buttons[account-1] prepare:prepare];
-}
 - (void)selectAccount:(NSButton *)sender {
-    [self selectAccount:sender prepare:nil];
+    [self openFromEntry:@"window" button:sender prepare:nil];
 }
 - (void)selectAccount:(NSButton *)sender prepare:(BOOL (^)(void))prepare {
+    [self openFromEntry:@"window" button:sender prepare:prepare];
+}
+- (void)openFromEntry:(NSString *)entry button:(NSButton *)sender prepare:(BOOL (^)(void))prepare {
+    if (sender.tag<1 || sender.tag>10) return;
+    NSDictionary *attempt=[self.networkMonitor beginLaunch:sender.tag entry:entry];
     NSNumber *key = @(sender.tag);
-    if (sender.tag < 1 || sender.tag > 10 || self.starting[key] || [self.checking containsObject:key]) return;
+    void (^end)(NSString *)=^(NSString *stage){[self.networkMonitor recordLaunch:attempt stage:stage identity:nil];};
+    if (self.starting[key] || [self.checking containsObject:key]) { end(@"failed"); return; }
     [self refresh];
     NSString *failure = [self openingBlocker:sender.tag expectedPID:0];
-    if (failure) { [self alert:L(@"暂时不能打开账号") detail:failure]; return; }
+    if (failure) { end(@"failed"); [self alert:L(@"暂时不能打开账号") detail:failure]; return; }
     NSInteger account = sender.tag;
     BOOL create = !self.loginAccount && !self.processes[key].count && ![NSFileManager.defaultManager fileExistsAtPath:ProfilePath(account)];
     if (create) {
@@ -3835,17 +3958,21 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
         NSModalResponse response = [choice runModal];
         [self.checking removeObject:key];
         [self refresh];
-        if (response == NSAlertSecondButtonReturn) { [self protectAndOpen:account prepare:prepare]; return; }
-        if (response != NSAlertFirstButtonReturn) return;
+        if (response == NSAlertSecondButtonReturn) {
+            failure=[self loginBlocker:account];
+            if(failure){end(@"failed");[self alert:L(@"状态已变化，未进入保护") detail:failure];return;}
+            self.loginAccount=account; [NSUserDefaults.standardUserDefaults setInteger:account forKey:@"loginProtectionAccount"];
+            create=NO;
+        } else if (response != NSAlertFirstButtonReturn) { end(@"cancelled"); return; }
         failure = [self openingBlocker:account expectedPID:0];
-        if (failure || self.processes[key].count) { [self alert:L(@"状态已变化，未创建") detail:failure ?: L(@"该账号已在运行，请重新点击。")]; return; }
+        if (failure || (create && self.processes[key].count)) { end(@"failed"); [self alert:L(@"状态已变化，未创建") detail:failure ?: L(@"该账号已在运行，请重新点击。")]; return; }
     }
     pid_t expectedPID = self.processes[key].count == 1 ? [self.processes[key].firstObject intValue] : 0;
-    [self checkAccount:account allowRisk:YES completion:^{ [self openCheckedAccount:account expectedPID:expectedPID create:create prepare:prepare]; }];
+    [self checkAccount:account allowRisk:YES abandoned:end completion:^{ [self openCheckedAccount:account expectedPID:expectedPID create:create prepare:prepare attempt:attempt]; }];
 }
-- (void)confirmEnvironment:(NSInteger)account completion:(void (^)(void))completion {
+- (void)confirmEnvironment:(NSInteger)account attempt:(NSDictionary *)attempt completion:(void (^)(void))completion {
     NSNumber *key = @(account);
-    if ([self.checking containsObject:key] || self.starting[key]) return;
+    if ([self.checking containsObject:key] || self.starting[key]) { [self.networkMonitor recordLaunch:attempt stage:@"failed" identity:nil]; return; }
     [self.checking addObject:key]; [self refresh];
     self.message.stringValue = [NSString stringWithFormat:L(@"账号 %02ld：正在检测电脑网络环境…"),(long)account];
     NSMutableArray *apps = [NSMutableArray array];
@@ -3871,74 +3998,80 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
             self.message.stringValue = confirmed ? @"" : [NSString stringWithFormat:L(@"账号 %02ld：已取消启动。"),(long)account];
             [self refresh];
             if (confirmed) completion();
+            else [self.networkMonitor recordLaunch:attempt stage:@"cancelled" identity:nil];
         });
     });
 }
-- (void)openCheckedAccount:(NSInteger)account expectedPID:(pid_t)expectedPID create:(BOOL)create prepare:(BOOL (^)(void))prepare {
+- (void)openCheckedAccount:(NSInteger)account expectedPID:(pid_t)expectedPID create:(BOOL)create prepare:(BOOL (^)(void))prepare attempt:(NSDictionary *)attempt {
     NSNumber *key = @(account);
     BOOL environmentConfirmed = [self.environmentConfirmed containsObject:key];
     [self.environmentConfirmed removeObject:key];
     [self refresh]; // The background check may outlive a process or a login-protection change.
     NSString *failure = [self openingBlocker:account expectedPID:expectedPID];
-    if (failure) { [self alert:L(@"实例或保护状态已变化") detail:failure]; return; }
+    void (^end)(NSString *)=^(NSString *stage){[self.networkMonitor recordLaunch:attempt stage:stage identity:nil];};
+    if (failure) { end(@"failed"); [self alert:L(@"实例或保护状态已变化") detail:failure]; return; }
     NSString *storageFailure = ValidateProfileRoot(ProfilePath(account),ProfilePath(account));
     BOOL riskAccepted = [self.storageRiskAccepted containsObject:key];
-    if (storageFailure && !riskAccepted) { [self alert:L(@"账号路径已变化") detail:storageFailure]; return; }
+    if (storageFailure && !riskAccepted) { end(@"failed"); [self alert:L(@"账号路径已变化") detail:storageFailure]; return; }
     NSArray *pids = self.processes[key];
     [self.errors removeObjectForKey:key];
-    if (pids.count == 1) { [self activatePID:[pids.firstObject intValue] account:account prepare:prepare]; return; }
+    if (pids.count == 1) { [self activatePID:[pids.firstObject intValue] account:account prepare:prepare attempt:attempt]; return; }
     NSString *bundlePath = ClaudeBundlePath();
-    if (!bundlePath) { [self alert:L(@"未找到官方 Claude.app") detail:L(@"请将官方 Claude.app 安装到 /Applications 或 ~/Applications 后重试。")] ; return; }
+    if (!bundlePath) { end(@"failed"); [self alert:L(@"未找到官方 Claude.app") detail:L(@"请将官方 Claude.app 安装到 /Applications 或 ~/Applications 后重试。")] ; return; }
     if (!environmentConfirmed) { // Every new launch shows the local proxy check; state is re-validated after confirmation.
-        [self confirmEnvironment:account completion:^{
+        [self confirmEnvironment:account attempt:attempt completion:^{
             [self.environmentConfirmed addObject:key];
-            [self openCheckedAccount:account expectedPID:expectedPID create:create prepare:prepare];
+            [self openCheckedAccount:account expectedPID:expectedPID create:create prepare:prepare attempt:attempt];
         }];
         return;
     }
     NSError *error = nil; BOOL directory = NO;
     BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:ProfilePath(account) isDirectory:&directory];
     if (!exists && !self.loginAccount && !create) {
-        self.message.stringValue = L(@"账号目录已变化，未创建新目录。请重新点击。"); return;
+        end(@"failed"); self.message.stringValue = L(@"账号目录已变化，未创建新目录。请重新点击。"); return;
     }
     if ((exists && !directory) || (!exists && ![NSFileManager.defaultManager createDirectoryAtPath:ProfilePath(account) withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&error])) {
-        [self alert:L(@"无法使用账号目录") detail:error.localizedDescription ?: L(@"该路径已存在且不是目录。未覆盖任何数据。")] ; return;
+        end(@"failed"); [self alert:L(@"无法使用账号目录") detail:error.localizedDescription ?: L(@"该路径已存在且不是目录。未覆盖任何数据。")] ; return;
     }
     if (!exists) [self setInitialSync:account pending:YES];
     NSString *codeConfig = CodeConfigPath(account);
     if (codeConfig && ![NSFileManager.defaultManager fileExistsAtPath:codeConfig] && ![NSFileManager.defaultManager createDirectoryAtPath:codeConfig withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:&error]) {
-        [self alert:L(@"无法创建 Claude Code 独立配置目录") detail:error.localizedDescription]; return;
+        end(@"failed"); [self alert:L(@"无法创建 Claude Code 独立配置目录") detail:error.localizedDescription]; return;
     }
     storageFailure = ValidateProfileRoot(ProfilePath(account),ProfilePath(account));
     if (!storageFailure && codeConfig) storageFailure = ValidateProfileRoot(codeConfig,codeConfig);
-    if (storageFailure && !riskAccepted) { [self alert:L(@"创建后隔离检查未通过") detail:storageFailure]; return; }
+    if (storageFailure && !riskAccepted) { end(@"failed"); [self alert:L(@"创建后隔离检查未通过") detail:storageFailure]; return; }
     [self refresh];
     if ([self openingBlocker:account expectedPID:0] || self.processes[key].count) {
-        self.message.stringValue = L(@"进程或登录保护状态已变化，未启动新实例，请重试。"); return;
+        end(@"failed"); self.message.stringValue = L(@"进程或登录保护状态已变化，未启动新实例，请重试。"); return;
     }
-    if (prepare && !prepare()) return;
+    if (prepare && !prepare()) { end(@"cancelled"); return; }
     // Claude handles a claude:// argument only at a cold start (4.16336), so this is the one way the link reaches just this account.
     NSString *link = self.launchLink, *prompt = self.launchPrompt; self.launchLink = nil; self.launchPrompt = nil;
-    if (link && !SidebarLinkValid(link)) { [self alert:L(@"无法打开账号") detail:L(@"预填链接无效，未启动。")]; return; }
+    if (link && !SidebarLinkValid(link)) { end(@"failed"); [self alert:L(@"无法打开账号") detail:L(@"预填链接无效，未启动。")]; return; }
     // A slow cold start can drop q (4.16336: the first page load is superseded before q is handed over), so the
     // instruction also goes to the clipboard; the completion dialog says to paste it when the box is empty.
     if (link && prompt) { [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:prompt forType:NSPasteboardTypeString]; }
     self.starting[key] = [NSDate date]; [self refresh];
     self.message.stringValue = [NSString stringWithFormat:L(@"正在启动账号 %02ld…"),(long)account];
-    NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
-    config.createsNewApplicationInstance = YES; config.activates = YES;
-    config.arguments = account == 1 ? @[] : @[[ @"--user-data-dir=" stringByAppendingString:ProfilePath(account)]];
-    if (link) config.arguments = [config.arguments arrayByAddingObject:link];
-    if (codeConfig) config.environment = @{@"CLAUDE_CONFIG_DIR":codeConfig};
-    // NSWorkspace merges the caller's environment into the new app; config.environment can override but not remove.
-    // A launcher started from an 02-10 Code shell would otherwise hand 01 that account's CLAUDE_CONFIG_DIR, and 01's
-    // transcripts would land in the other account's folder (2026-11-05). Drop it from our own environment instead.
-    unsetenv("CLAUDE_CONFIG_DIR");
-    NSDate *requested = [NSDate date];
     [self.pendingLaunches addObject:key];
-    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:bundlePath] configuration:config completionHandler:^(NSRunningApplication *app, NSError *launchError) {
+    NSDate *requested = [NSDate date];
+    SubmitManualLaunch(NSWorkspace.sharedWorkspace,bundlePath,account,codeConfig,link,self.networkMonitor,attempt,^(NSRunningApplication *app, NSError *launchError) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.pendingLaunches removeObject:key];
+            if ([self.networkMonitor acceptsLaunch:attempt]) {
+                pid_t returnedPID=app.processIdentifier;
+                NSDictionary *identity=(!launchError && app && !app.terminated)
+                    ? MonitorIdentity(account,returnedPID) : nil;
+                // AppKit specifies isEqual: (not PID alone) to compare running applications.
+                if (identity && (app.terminated ||
+                    ![app isEqual:[NSRunningApplication runningApplicationWithProcessIdentifier:returnedPID]] ||
+                    ![Canonical(identity[@"image"]) isEqual:Canonical([bundlePath stringByAppendingPathComponent:@"Contents/MacOS/Claude"])]))
+                    identity=nil;
+                // LaunchServices may return an existing application or a concurrent launch.
+                if (!launchError) [self.networkMonitor recordLaunch:attempt stage:@"returned" identity:identity];
+                [self.networkMonitor recordLaunch:attempt stage:launchError?@"failed":identity?@"returned_instance":@"unverified" identity:identity];
+            }
             if (!launchError) { [self.errors removeObjectForKey:key]; [self markUsed:account]; }
             if (launchError) { [self.starting removeObjectForKey:key]; self.errors[key] = launchError.localizedDescription; self.message.stringValue = [L(@"启动失败：") stringByAppendingString:launchError.localizedDescription]; }
             // A returned pre-existing app is not evidence that the requested environment took effect.
@@ -3948,17 +4081,18 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
             }
             [self refresh];
         });
-    }];
+    });
 }
-- (void)activatePID:(pid_t)pid account:(NSInteger)account prepare:(BOOL (^)(void))prepare {
+- (void)activatePID:(pid_t)pid account:(NSInteger)account prepare:(BOOL (^)(void))prepare attempt:(NSDictionary *)attempt {
     // Revalidate the identity immediately before activating; never fall back to a bundle-wide open.
     NSArray *args = Arguments(pid); char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
     if (!args || AccountForArguments(args) != account || proc_pidpath(pid,path,sizeof(path)) <= 0 || !IsMainExecutable(@(path))) {
+        [self.networkMonitor recordLaunch:attempt stage:@"failed" identity:nil];
         [self alert:L(@"实例状态已改变") detail:L(@"无法核对该 PID。请稍后再次点击，未启动新实例。")] ; [self refresh]; return;
     }
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if (!app || app.terminated) { [self alert:L(@"实例已退出") detail:L(@"请再次点击启动。")] ; return; }
-    if (prepare && !prepare()) return;
+    if (!app || app.terminated) { [self.networkMonitor recordLaunch:attempt stage:@"failed" identity:nil]; [self alert:L(@"实例已退出") detail:L(@"请再次点击启动。")] ; return; }
+    if (prepare && !prepare()) { [self.networkMonitor recordLaunch:attempt stage:@"cancelled" identity:nil]; return; }
     // A running Claude ignores links in a second launch's arguments, and a system-opened link may reach another account.
     NSString *prompt = self.launchPrompt; self.launchLink = nil; self.launchPrompt = nil;
     if (prompt) {
@@ -3966,12 +4100,19 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
         BOOL copied = [NSPasteboard.generalPasteboard setString:prompt forType:NSPasteboardTypeString];
         [self alert:L(@"账号已在运行，不能自动填入") detail:copied ? L(@"分组指令已复制到剪贴板。在这个账号里新建一个 Code 会话，粘贴、检查后自己发送。") : L(@"无法复制到剪贴板。请先正常退出这个账号，再回到同步完成提示重试。")];
     }
+    NSDictionary *before=[self.networkMonitor acceptsLaunch:attempt] ? MonitorIdentity(account,pid) : nil;
     [app unhide]; [self markUsed:account];
-    if (@available(macOS 14.0, *)) {
-        [NSApp yieldActivationToApplication:app];
-        [app activateFromApplication:NSRunningApplication.currentApplication options:NSApplicationActivateAllWindows];
-    } else {
-        [app activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+    BOOL accepted=SubmitManualActivation(app,NSApp,self.networkMonitor,attempt,before);
+    if ([self.networkMonitor acceptsLaunch:attempt]) {
+        if (!accepted) [self.networkMonitor recordLaunch:attempt stage:@"failed" identity:nil];
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/4),dispatch_get_main_queue(),^{
+            if (![self.networkMonitor acceptsLaunch:attempt]) return;
+            NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
+            BOOL frontmost=front.processIdentifier==pid && [app isEqual:front];
+            NSDictionary *after=frontmost && before && !app.terminated ? MonitorIdentity(account,pid) : nil;
+            BOOL verified=after && [before isEqual:after] && !app.terminated;
+            [self.networkMonitor recordLaunch:attempt stage:verified?@"activated":@"unverified" identity:verified?after:nil];
+        });
     }
     if (![self.settings[@"restoreMinimized"] boolValue]) {
         self.message.stringValue = [NSString stringWithFormat:L(@"已激活账号 %02ld；按设置保留窗口最小化状态。"),(long)account]; return;
@@ -4139,8 +4280,71 @@ static void TestTutorial(void) {
     UIEnglish = savedEnglish; [preferences removePersistentDomainForName:suite];
     puts("PASS: tutorial shows once, step forward/back/skip, targets and card placement, resize, picker, bundled local guide, starts nothing");
 }
+// Test receiver at the two AppKit dispatch boundaries. No NSWorkspace open
+// or NSApplication activation is delivered to the OS during this self-test.
+@interface ManualOpenCapture : NSObject
+@property NSUInteger opens, activations, launchEvents, activateEvents;
+@property (copy) NSDictionary *configuration;
+@end
+@implementation ManualOpenCapture
+- (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)config
+           completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
+    self.opens++;
+    self.configuration=@{@"url":url.path,@"arguments":config.arguments,@"environment":config.environment ?: @{},
+                         @"new":@(config.createsNewApplicationInstance),@"activates":@(config.activates),
+                         @"inheritsCodeConfig":@(getenv("CLAUDE_CONFIG_DIR")!=NULL)};
+    completion(nil,nil);
+}
+- (void)yieldActivationToApplication:(NSRunningApplication *)app { NSCAssert((id)app==self,@"activate selected PID"); }
+- (BOOL)activateFromApplication:(NSRunningApplication *)source options:(NSApplicationActivationOptions)options {
+    NSCAssert(options==NSApplicationActivateAllWindows,@"activation options");self.activations++;return YES;
+}
+- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options {
+    NSCAssert(options==(NSApplicationActivateAllWindows|NSApplicationActivateIgnoringOtherApps),@"activation options");self.activations++;return YES;
+}
+- (void)recordLaunch:(NSDictionary *)attempt stage:(NSString *)stage identity:(NSDictionary *)identity {
+    if ([stage isEqual:@"request"]) self.launchEvents++;
+    else if ([stage isEqual:@"activate_request"]) self.activateEvents++;
+    else NSCAssert(NO,@"unexpected dispatch stage");
+}
+@end
+
+static void TestManualOpenIndependence(void) {
+    const char *prior=getenv("CLAUDE_CONFIG_DIR");char *saved=prior ? strdup(prior) : NULL;
+    NSString *bundle=@"/isolated-fixture/Claude.app";
+    for (NSInteger account=1;account<=10;account++) {
+        for (NSNumber *prefill in @[@NO,@YES]) {
+            NSString *link=prefill.boolValue ? @"claude://code/new?q=fixture" : nil;
+            NSArray *expected=account==1 ? @[] : @[[@"--user-data-dir=" stringByAppendingString:ProfilePath(account)]];
+            if (link) expected=[expected arrayByAddingObject:link];
+            NSString *code=CodeConfigPath(account);
+            NSDictionary *environment=code ? @{@"CLAUDE_CONFIG_DIR":code} : @{};
+            NSDictionary *off=nil;
+            for (NSNumber *recording in @[@NO,@YES]) {
+                ManualOpenCapture *spy=[ManualOpenCapture new];
+                NetworkMonitor *monitor=recording.boolValue ? (id)spy : nil;
+                setenv("CLAUDE_CONFIG_DIR","/isolated-fixture/inherited",1);
+                __block NSUInteger callbacks=0;
+                SubmitManualLaunch((id)spy,bundle,account,code,link,monitor,@{},^(NSRunningApplication *app,NSError *error){callbacks++;});
+                NSDictionary *submitted=spy.configuration;
+                NSCAssert(callbacks==1 && spy.opens==1 && !spy.activations && spy.launchEvents==recording.unsignedIntegerValue,@"one cold launch");
+                NSCAssert([submitted[@"url"] isEqual:bundle] && [submitted[@"arguments"] isEqual:expected] &&
+                    [submitted[@"environment"] isEqual:environment] && ![submitted[@"inheritsCodeConfig"] boolValue] &&
+                    [submitted[@"new"] boolValue] && [submitted[@"activates"] boolValue],@"account launch contract");
+                if (off) NSCAssert([submitted isEqual:off],@"recording does not change OS inputs"); else off=submitted;
+                NSUInteger opensBefore=spy.opens;
+                BOOL accepted=SubmitManualActivation((id)spy,(id)spy,monitor,@{},nil);
+                NSCAssert(accepted && spy.opens==opensBefore && spy.activations==1 && spy.activateEvents==recording.unsignedIntegerValue,@"activation without relaunch");
+            }
+        }
+    }
+    if (saved) {setenv("CLAUDE_CONFIG_DIR",saved,1);free(saved);} else unsetenv("CLAUDE_CONFIG_DIR");
+    puts("PASS: accounts 01-10, recording off/on, ordinary and prefilled launch, one activation with no relaunch");
+}
 static int SelfTest(void) {
     @autoreleasepool {
+        TestManualOpenIndependence();
+        TestRecordingPowerNotifications();
         TestSettings();
         TestLogStorage();
         TestProjects();
@@ -4184,6 +4388,14 @@ static int SelfTest(void) {
         NSCAssert(!IsMainExecutable(@"/usr/local/bin/claude"),@"CLI excluded");
         NSCAssert(!IsMainExecutable(@"/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper"),@"helper excluded");
         NSCAssert(Arguments(getpid()).count > 0,@"kernel argv");
+        // A URL and a profile switch in the environment tail are never returned.
+        {
+            char fixture[]="xxxx/fixture/Claude\0Claude\0--user-data-dir\0/test/profile\0claude://code/new?q=hidden\0--user-data-dir=/environment\0PRIVATE=hidden";
+            int argc=4;memcpy(fixture,&argc,sizeof(argc));
+            NSArray *args=ProfileArguments(fixture,sizeof(fixture));
+            NSCAssert([args isEqual:(@[@"Claude",@"--user-data-dir",@"/test/profile"])],@"profile metadata only");
+            NSCAssert(ProfileArguments(fixture,10)==nil,@"truncated argv rejected");
+        }
         NSCAssert(AccountForArguments(@[@"Claude",@"--user-data-dir=/tmp/a",@"--user-data-dir=/tmp/b"]) == -1,@"duplicate override rejected");
         NSCAssert(LoginConflict(@{@1:@[@123]},2),@"other account blocks login");
         NSCAssert(LoginConflict(@{@0:@[@123]},2),@"unmanaged official instance blocks login");
@@ -4613,6 +4825,7 @@ static int UISettingsTest(NSString *output) {
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc==2 && strcmp(argv[1],"--manual-open-self-test")==0) { TestManualOpenIndependence(); return 0; }
         if (argc > 2 && strcmp(argv[1],"--ui-self-test") == 0) return UISettingsTest(@(argv[2]));
         if (argc > 1 && strcmp(argv[1],"--self-test") == 0) return SelfTest();
         if (argc > 1 && strcmp(argv[1],"--proxy-check") == 0) { NSMutableArray *apps = [NSMutableArray array]; for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) [apps addObject:@{@"bundle":app.bundleIdentifier ?: @"",@"name":app.localizedName ?: @""}]; NSDictionary *r = ProxyEnvironmentReport(apps); printf("%s\n%s\n",[r[@"ok"] boolValue] ? "已检测到代理" : "未检测到可用代理",[[r[@"lines"] componentsJoinedByString:@"\n"] UTF8String]); return 0; }

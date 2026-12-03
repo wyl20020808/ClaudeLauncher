@@ -315,7 +315,7 @@ internal static class SessionSyncTests {
         Check(scan.Skipped.Any(s => s.Reason == "missing" && s.ProjectPath == c) && scan.Skipped.Any(s => s.Reason == "outside" && s.Cwd == old), "diagnosis: records why sessions were skipped");
 
         string logs = Path.Combine(root, "logs"); Directory.CreateDirectory(logs);
-        string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string user = KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile);
         File.WriteAllLines(Path.Combine(logs, "launcher-1.jsonl"), new[] {
             new JavaScriptSerializer().Serialize(new { utc = "2026-11-01T01:02:03.0000000Z", action = "heartbeat", detail = "accounts=1" }),
             new JavaScriptSerializer().Serialize(new { utc = "2026-11-01T01:02:04.0000000Z", action = "session_links_write", detail = "x" }),

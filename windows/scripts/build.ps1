@@ -1,4 +1,4 @@
-﻿param([switch]$Preview, [string]$OutputDirectory)
+﻿param([switch]$Preview, [switch]$CompileOnly, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $bin = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $projectRoot 'artifacts/bin' }
@@ -48,12 +48,19 @@ foreach ($name in @('src/SessionSync.cs', 'src/Organization.cs', 'src/SupportRep
     if ($hit) { throw ('Network or process API in ' + $name + ':' + $hit.LineNumber) }
 }
 $output = Join-Path $bin 'ClaudeLauncher.exe'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-observer.ps1') -OutputDirectory $bin -Test
+if ($LASTEXITCODE -ne 0) { throw 'Observer build failed.' }
+$arguments += '/resource:' + (Join-Path $bin 'observer.sha256') + ',ClaudeMaster.ObserverHash'
 $sources = @((Join-Path $projectRoot 'src/ClaudeLauncher.cs'), (Join-Path $projectRoot 'src/ProfileDeletion.cs'), (Join-Path $projectRoot 'src/Diagnostics.cs'), (Join-Path $projectRoot 'src/Updates.cs'), (Join-Path $projectRoot 'src/Usage.cs'), (Join-Path $projectRoot 'src/Settings.cs'), (Join-Path $projectRoot 'src/LocalFiles.cs'), (Join-Path $projectRoot 'src/ConfigSync.cs'), (Join-Path $projectRoot 'src/Projects.cs'), (Join-Path $projectRoot 'src/Appearance.cs'), (Join-Path $projectRoot 'src/DisplayNameReader.cs'), (Join-Path $projectRoot 'src/Handoff.cs'), (Join-Path $projectRoot 'src/ProxyCheck.cs'), (Join-Path $projectRoot 'src/SessionSync.cs'), (Join-Path $projectRoot 'src/Organization.cs'), (Join-Path $projectRoot 'src/SupportReport.cs'), (Join-Path $projectRoot 'src/SidebarGroups.cs'), (Join-Path $projectRoot 'src/Tutorial.cs'), (Join-Path $projectRoot 'src/Storage.cs'), (Join-Path $projectRoot 'src/LauncherUI.cs'))
+$sources += Join-Path $projectRoot 'src/NetworkMonitorWindow.cs'
+$sources += Join-Path $projectRoot 'src/ObserverRecordFile.cs'
+$sources += Join-Path $projectRoot 'src/RestrictedObserverProcess.cs'
 & $compiler @arguments /target:winexe ('/win32icon:' + $icon) ('/win32manifest:' + (Join-Path $projectRoot 'src/app.manifest')) ('/out:' + $output) @sources
 if ($LASTEXITCODE -ne 0) { throw 'GUI build failed.' }
 $test = Join-Path $bin 'LauncherTests.exe'
-& $compiler @arguments /target:exe /main:LauncherTests ('/out:' + $test) @sources (Join-Path $projectRoot 'tests/LauncherTests.cs') (Join-Path $projectRoot 'tests/SyncTests.cs') (Join-Path $projectRoot 'tests/SessionSyncTests.cs') (Join-Path $projectRoot 'tests/TutorialTests.cs') (Join-Path $projectRoot 'tests/DeletionTests.cs') (Join-Path $projectRoot 'tests/UpdateTests.cs')
+& $compiler @arguments /target:exe /main:LauncherTests ('/out:' + $test) @sources (Join-Path $projectRoot 'tests/LauncherTests.cs') (Join-Path $projectRoot 'tests/MonitorBench.cs') (Join-Path $projectRoot 'tests/ObserverPermissions.cs') (Join-Path $projectRoot 'tests/SyncTests.cs') (Join-Path $projectRoot 'tests/SessionSyncTests.cs') (Join-Path $projectRoot 'tests/TutorialTests.cs') (Join-Path $projectRoot 'tests/DeletionTests.cs') (Join-Path $projectRoot 'tests/UpdateTests.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Test build failed.' }
+if ($CompileOnly) { Write-Output $output; return }
 & $test
 if ($LASTEXITCODE -ne 0) { throw 'Launcher tests failed.' }
 # GUI 子系统程序经管道才会等待退出并返回输出。
