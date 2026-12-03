@@ -9,7 +9,7 @@
 
 关心启动时的美国代理时，在网络记录中填写 `US=实际节点名`、选择 Clash 日志并先开始记录。默认预览按整台电脑列出 Claude 冷启动时的代理监听状态、首批连接决策和缺失证据。独立末跳记录可另外核对指定的美国出口 IP。[设置和报告读法](docs/CLAUDE-MASTER.md)
 
-每个账号使用独立数据目录，由用户手动启动或切换。在 **系统设置 → 启动行为** 可开启「打开 Claude Master 时自动记录」。从 **日志记录 → 网络记录…** 选择账号和时段，报告开头显示看见几次运行、几次能核实由 Master 创建、几次有采样缺口。按创建时间可定位单次运行、核对 Clash 证据并导出当前预览。收到平台停用通知时，也可以标记收到时间。Windows 从 1.9.9 起提供监测，macOS 开发版已在 Apple M4 上用合成桌面实例核对。[macOS 验收范围与实际导出](docs/ACCEPTANCE-macos-claude-master-1.9.9-baseline.md) [使用方法与证据判读](docs/CLAUDE-MASTER.md)
+每个账号使用独立数据目录，由用户手动启动或切换。在 **系统设置 → 启动行为** 可开启「打开 Claude Master 时自动记录」。从 **日志记录 → 网络记录…** 选择账号和时段，报告开头显示看见几次运行、几次能核实由 Master 创建、几次有采样缺口。按创建时间可定位单次运行、核对 Clash 证据并导出当前预览。收到平台停用通知时，也可以标记收到时间。网络记录从 Windows 1.9.9、macOS 1.8.8 起提供。macOS 版已在 Apple M4 上用合成桌面实例核对。[macOS 验收范围与实际导出](docs/ACCEPTANCE-macos-claude-master-1.9.9-baseline.md) [使用方法与证据判读](docs/CLAUDE-MASTER.md)
 
 > 非官方工具，与 Anthropic 无关联。所有管理功能只在本机执行，不向 Claude／Anthropic 发送任何请求。
 

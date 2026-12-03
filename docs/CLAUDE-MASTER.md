@@ -1,6 +1,6 @@
 # Claude Master · 多账号与网络记录
 
-**Claude Master**（Claude 大师）可以复盘本机 Claude Desktop 启动时的代理选择、可核实的公网出口和监测空档。只有一个账号也可以使用。原有多账号管理继续提供手动创建、启动、切换账号和同步会话。Windows 1.9.9 提供网络记录。macOS 开发版在 Apple M4 实机用本地夹具核对了启动记录。[macOS 真机报告](ACCEPTANCE-macos-claude-master-1.9.9-baseline.md)
+**Claude Master**（Claude 大师）可以复盘本机 Claude Desktop 启动时的代理选择、可核实的公网出口和监测空档。只有一个账号也可以使用。原有多账号管理继续提供手动创建、启动、切换账号和同步会话。Windows 1.9.9 和 macOS 1.8.8 提供网络记录。macOS 版在 Apple M4 实机用本地夹具核对了启动记录。[macOS 真机报告](ACCEPTANCE-macos-claude-master-1.9.9-baseline.md)
 
 ## 第一次记录
 
