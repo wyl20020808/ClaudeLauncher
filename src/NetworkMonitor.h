@@ -1,6 +1,6 @@
 #import <Cocoa/Cocoa.h>
 
-void TestRecordingPowerNotifications(void);
+void TestNetworkRecordingInputs(void);
 
 @interface NetworkMonitor : NSWindowController <NSWindowDelegate>
 - (instancetype)initWithInstances:(NSArray<NSDictionary *> *(^)(void))instances
@@ -13,5 +13,6 @@ void TestRecordingPowerNotifications(void);
 - (BOOL)acceptsLaunch:(NSDictionary *)attempt;
 - (void)recordLaunch:(NSDictionary *)attempt stage:(NSString *)stage identity:(NSDictionary *)identity;
 - (void)setAutomaticRecording:(BOOL)on;
+- (void)instanceInventoryChanged;
 - (void)finish;
 @end

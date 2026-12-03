@@ -48,7 +48,23 @@ static NSArray *ObserveRecordingPower(NSNotificationCenter *center, void (^event
     }
     return tokens;
 }
-void TestRecordingPowerNotifications(void) {
+static NSDictionary *RecordingRootsCommand(NSArray *roots) {
+    return @{@"op":@"roots", @"asOfMs":@((long long)(NSDate.date.timeIntervalSince1970*1000)),
+             @"healthy":roots ? @YES : @NO, @"roots":roots ?: @[]};
+}
+
+void TestNetworkRecordingInputs(void) {
+    // The Go reader requires a JSON boolean. A nil inventory is a sampling gap;
+    // a successful scan with no running instances still counts as a valid sample.
+    for (id sample in @[NSNull.null, @[], @[@{@"pid":@42}]]) {
+        NSArray *roots=sample==NSNull.null ? nil : sample;
+        NSData *wire=[NSJSONSerialization dataWithJSONObject:RecordingRootsCommand(roots) options:0 error:nil];
+        NSDictionary *message=[NSJSONSerialization JSONObjectWithData:wire options:0 error:nil];
+        NSNumber *healthy=message[@"healthy"];
+        NSCAssert(healthy && CFGetTypeID((__bridge CFTypeRef)healthy)==CFBooleanGetTypeID() &&
+                  healthy.boolValue==(roots!=nil) &&
+                  [message[@"roots"] isEqual:(roots ?: @[])], @"typed roots message on the observer pipe");
+    }
     // Synthetic notifications stay in this private center. No real sleep, wake or worker.
     NSNotificationCenter *center=[NSNotificationCenter new];
     NSMutableArray *stages=[NSMutableArray array];
@@ -262,7 +278,10 @@ static NSString *DurationText(long long ms) {
         @"pid":identity[@"pid"] ?: @0, @"born":identity[@"born"] ?: @0,
         @"asOfMs":@((long long)(NSDate.date.timeIntervalSince1970*1000))}];
 }
-- (void)sendRoots { NSArray *roots=self.instances(); [self send:@{@"op":@"roots",@"asOfMs":@((long long)(NSDate.date.timeIntervalSince1970*1000)),@"healthy":@(roots!=nil),@"roots":roots ?: @[]}]; }
+- (void)sendRoots { [self send:RecordingRootsCommand(self.instances())]; }
+- (void)instanceInventoryChanged {
+    if ((self.recording || self.starting) && !self.stopping) [self sendRoots];
+}
 - (void)start:(id)sender { [self beginRecording:NO]; }
 - (void)beginRecording:(BOOL)automatic {
     if(self.recording || self.starting || self.stopping || ![self ensureWorker])return;

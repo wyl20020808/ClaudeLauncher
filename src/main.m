@@ -3519,7 +3519,12 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *co
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return ![self.settings[@"closeToBackground"] boolValue]; }
 - (void)refresh {
     NSString *failure = nil; NSDictionary *snapshot = Scan(&failure);
+    // Forward an already observed PID change before the next three-second tick.
+    // The observer still verifies the process generation around the socket read.
+    BOOL inventoryChanged = (failure != nil) != (self.scanError != nil) ||
+                            (snapshot && ![snapshot isEqualToDictionary:self.processes]);
     self.scanError = failure; if (snapshot) {self.processes=snapshot;self.networkScanDate=NSDate.date;}
+    if (inventoryChanged) [self.networkMonitor instanceInventoryChanged];
     self.endLoginButton.enabled = self.loginAccount != 0 && !self.checking.count && !self.starting.count;
     self.endLoginButton.hidden = self.loginAccount == 0;
     for (NSInteger n = 1; n <= 10; n++) {
@@ -4344,7 +4349,7 @@ static void TestManualOpenIndependence(void) {
 static int SelfTest(void) {
     @autoreleasepool {
         TestManualOpenIndependence();
-        TestRecordingPowerNotifications();
+        TestNetworkRecordingInputs();
         TestSettings();
         TestLogStorage();
         TestProjects();

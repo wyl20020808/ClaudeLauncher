@@ -1,5 +1,9 @@
 # Claude 大师运行复盘验收
 
+## 2026-12-03 · macOS 实机补验
+
+Apple M4 已完成开发版签名构建、真实套接字采样、启动界面联调及脱敏导出。下文保留 Windows 发布时的交叉验证记录。[macOS 验收报告与原始导出](ACCEPTANCE-macos-claude-master-1.9.9-baseline.md)
+
 ## 2026-12-03 · Claude 启动时的美国代理核验
 
 Windows 便携 ZIP 共 8,086,841 B，SHA-256 为 `1130e191ae193b61edc86ae4990c6e71988dcf7a29730d2cc178a734c54864df`。Windows Go 103 项（含子测试）及 `go vet` 通过，另用独立驱动实测两个开关状态。WPF 离屏 527 项、配置同步 179 项、会话同步 484 项、引导 80 项、启动器自检 331 项通过。普通符号链接用例继续走复制回退。

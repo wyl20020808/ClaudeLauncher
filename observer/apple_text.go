@@ -41,6 +41,23 @@ func appleEndpoint(s string) netip.AddrPort {
 	}
 	return endpoint(s[:pos], s[pos+1:])
 }
+
+// nettop uses mixed case for TCP states; lsof uses BSD's underscore spelling.
+func appleState(raw string) string {
+	switch s := strings.ToLower(raw); s {
+	case "synsent", "syn_sent":
+		return "syn-sent"
+	case "synreceived", "synrcvd", "syn_received", "syn_rcvd":
+		return "syn-received"
+	case "listen", "listening":
+		return "listen"
+	case "":
+		return "observed"
+	default:
+		return s
+	}
+}
+
 func nettopRows(text string) ([]flow, bool) {
 	reader := csv.NewReader(strings.NewReader(text))
 	reader.FieldsPerRecord = -1
@@ -110,15 +127,9 @@ func nettopRows(text string) ([]flow, bool) {
 			continue
 		}
 		left, right, _ := strings.Cut(f[1], "<->")
-		item := flow{PID: pid, Proto: proto, Local: appleEndpoint(left), Peer: appleEndpoint(right), Interface: field("interface"), State: strings.ToLower(field("state"))}
+		item := flow{PID: pid, Proto: proto, Local: appleEndpoint(left), Peer: appleEndpoint(right), Interface: field("interface"), State: appleState(field("state"))}
 		if !item.Local.IsValid() {
 			continue
-		}
-		if strings.HasPrefix(item.State, "listen") {
-			item.State = "listen"
-		}
-		if item.State == "" {
-			item.State = "observed"
 		}
 		if n, e := strconv.ParseUint(field("bytes_in"), 10, 64); e == nil {
 			item.In = &n
@@ -133,6 +144,7 @@ func nettopRows(text string) ([]flow, bool) {
 func lsofRows(text string) []flow {
 	var result []flow
 	var f flow
+	var family string
 	pid := 0
 	finish := func() {
 		if f.PID > 0 && f.Local.IsValid() && (f.Proto == "TCP" || f.Proto == "UDP") {
@@ -148,10 +160,14 @@ func lsofRows(text string) []flow {
 		case 'p':
 			finish()
 			f = flow{}
+			family = ""
 			pid, _ = strconv.Atoi(v)
 		case 'f':
 			finish()
 			f = flow{PID: pid, State: "observed"}
+			family = ""
+		case 't':
+			family = v
 		case 'P':
 			f.Proto = v
 		case 'n':
@@ -159,11 +175,17 @@ func lsofRows(text string) []flow {
 			f.Local = appleEndpoint(left)
 			f.Peer = appleEndpoint(right)
 			if strings.HasPrefix(left, "*:") {
-				f.Local = endpoint("0.0.0.0", strings.TrimPrefix(left, "*:"))
+				port := strings.TrimPrefix(left, "*:")
+				switch family {
+				case "IPv4":
+					f.Local = endpoint("0.0.0.0", port)
+				case "IPv6":
+					f.Local = endpoint("::", port)
+				}
 			}
 		case 'T':
 			if v, ok := strings.CutPrefix(v, "ST="); ok {
-				f.State = strings.ToLower(v)
+				f.State = appleState(v)
 			}
 		}
 	}

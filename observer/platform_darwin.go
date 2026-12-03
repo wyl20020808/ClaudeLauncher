@@ -161,7 +161,7 @@ func machineSnapshot(inventory rootInventory) snapshot {
 	if !ok || !parsed || len(flows) == 0 {
 		// Apple's libproc lsof is built without device-cache files. Keep user,
 		// host and port lookups disabled and avoid blocking filesystem calls.
-		fallback, ok := readSystem("/usr/sbin/lsof", "-bnPl", "-i", "-FpfPnT")
+		fallback, ok := readSystem("/usr/sbin/lsof", "-bnPl", "-i", "-FpftPnT")
 		flows = lsofRows(fallback)
 		if !ok {
 			s.CoreUnavailable = true

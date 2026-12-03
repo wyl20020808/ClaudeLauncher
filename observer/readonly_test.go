@@ -26,7 +26,7 @@ func TestRuntimeCapabilities(t *testing.T) {
 	reads := map[string]bool{
 		"/bin/ps -www -axo pid=,ppid=,lstart=,comm=":                       true,
 		"/usr/bin/nettop -n -x -L 1 -J interface,state,bytes_in,bytes_out": true,
-		"/usr/sbin/lsof -bnPl -i -FpfPnT":                                  true,
+		"/usr/sbin/lsof -bnPl -i -FpftPnT":                                 true,
 		"/usr/sbin/scutil --proxy":                                         true,
 	}
 	entries, e := os.ReadDir(".")

@@ -189,6 +189,28 @@ func TestAppleTextAndSecretFiltering(t *testing.T) {
 		t.Fatal("genuine failure not parsed")
 	}
 }
+func TestDarwinHandshakeAndListenerFamily(t *testing.T) {
+	for _, tc := range []struct{ nettop, lsof, want string }{
+		{"SynSent", "SYN_SENT", "syn-sent"}, {"SynReceived", "SYN_RCVD", "syn-received"},
+	} {
+		raw := ",interface,state,bytes_in,bytes_out,\nClaude.101,,,,,\n tcp4 127.0.0.1:51001<->127.0.0.1:7890,lo0," + tc.nettop + ",0,0,\n"
+		rows, _ := nettopRows(raw)
+		fallback := lsofRows("p101\nf3\ntIPv4\nPTCP\nn127.0.0.1:51001->127.0.0.1:7890\nTST=" + tc.lsof + "\n")
+		if len(rows) != 1 || rows[0].State != tc.want || len(fallback) != 1 || fallback[0].State != tc.want {
+			t.Errorf("%s / %s: %v, %v", tc.nettop, tc.lsof, rows, fallback)
+		}
+	}
+	for _, tc := range []struct{ family, v4, v6 string }{
+		{"tIPv6\n", listenerUnknown, listenerPresent}, {"tIPv4\n", listenerPresent, listenerUnknown},
+		{"", listenerUnknown, listenerUnknown},
+	} {
+		s := snapshot{Flows: lsofRows("p101\nf3\n" + tc.family + "PTCP\nn*:7890\nTST=LISTEN\n")}
+		if listenerState(s, address("127.0.0.1:7890")) != tc.v4 || listenerState(s, address("[::1]:7890")) != tc.v6 {
+			t.Errorf("lsof wildcard family %q: %v", tc.family, s.Flows)
+		}
+	}
+}
+
 func ngBlock(typ uint32, body []byte) []byte {
 	for len(body)%4 != 0 {
 		body = append(body, 0)

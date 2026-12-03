@@ -1,5 +1,9 @@
 # 项目状态
 
+## macOS 对照 Windows 1.9.9 真机验收（2026-12-03，dev 开发构建）
+
+在 Apple M4 上修复了 AppKit 实例清单布尔值、清单转交延迟、TCP 握手状态及回退时的监听地址族。固定签名双架构构建和本地夹具实测已完成。九次冷启动中，指定节点匹配 2 次、路径风险 2 次、证据不足 5 次，公网出口核实 0 次。[实测条件、窗口结果与脱敏导出](ACCEPTANCE-macos-claude-master-1.9.9-baseline.md)
+
 ## Windows 1.9.9 · Claude 大师（2026-12-03，已发布）
 
 [GitHub 正式发布页](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/windows-v1.9.9) 已设为 Latest，标签指向 `a06c2f67e67220b3c0935be34de718849358788f`。Windows 安装包包含宿主及采集器，大小 9,709,476 B，SHA-256 为 `d20134011733f0ed0977959853c644167b4ab1d2646e6becee03f74215ce0531`。Windows 更新清单已用项目既有 RSA 发布密钥签名并验签。安装程序未做 Authenticode 签名。
