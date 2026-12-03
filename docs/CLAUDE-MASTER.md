@@ -37,6 +37,8 @@
 
 ### 其他记录操作
 
+从非常早期的单文件更新通道升级时，若目录里仅有主程序，请使用本版本的完整 Setup 安装配套采集器。[Windows 1.9.9 下载页](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/windows-v1.9.9)
+
 Windows 用户可从 GitHub Releases 下载 `ClaudeLauncherSetup-1.9.9.exe`。使用开发便携包时，解压后运行 `ClaudeLauncher.exe`，配套的 `ClaudeNetworkObserver.exe` 需与它放在同一目录。若旧启动器已在通知区域运行，先从其菜单退出启动器，再打开预览版。
 
 1. 打开 **日志记录 → 网络记录…**。Windows 通知区域和 macOS 菜单栏也有同一入口。默认只查看详情或预览历史。
