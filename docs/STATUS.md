@@ -1,8 +1,19 @@
 # 项目状态
 
-## macOS 1.8.8 · Claude 大师（2026-12-03）
+## macOS 1.8.8 · Claude 大师（2026-12-03，已发布）
 
-版本号 1.8.8，构建号 39。发布包含 macOS 验收修复、脱敏报告及会话往返同步修复。Windows 附件沿用 1.9.9 的安装包与签名清单。[版本说明](RELEASE-macos-1.8.8.md)
+版本号 1.8.8，构建号 39。验收修复及脱敏报告在 `ced4c46`，发布标签 `macos-v1.8.8` 指向 `7098764`。已推送 dev 并快进合入 main。本版含会话往返同步修复。GitHub 已将此版设为 Latest。[发布页](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/macos-v1.8.8) · [版本说明](RELEASE-macos-1.8.8.md)
+
+| 公开下载附件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `ClaudeLauncher-1.8.8.dmg` | 13,363,334 | `321a40867b25d88680bb64e10fd03537c23ba5716072d6ac29a74845870d703b` |
+| `latest-macos.json` | 711 | `44ed472317cf8540bd8cfcf731820960820c799bf0cbb943c64ae8b2fcd15e39` |
+| `ClaudeLauncherSetup-1.9.9.exe` | 9,709,476 | `d20134011733f0ed0977959853c644167b4ab1d2646e6becee03f74215ce0531` |
+| `latest-windows.json` | 722 | `62dac2dbdd8b2728f921d994304240b3111f346af5b629d351d655bc5d7dfe7d` |
+
+签名打包演练、草稿回读及正式 `latest/download` 四项复核均通过。按正式标签再次下载，Windows 两个文件与原 `windows-v1.9.9` 附件逐字节相同，两端清单均通过项目公钥验签。公开 DMG 与本地发布产物逐字节相同，磁盘映像校验通过。只读挂载后，DMG、宿主和助手均通过既有本地自签名证书校验，宿主与助手均含 arm64 和 x86_64。本版无 Apple 公证。
+
+在 Apple M4 上直接从公开 DMG 运行宿主。arm64 原生及 x86_64（Rosetta）各通过 23 项自检及独立人工启动入口自检。原生离屏界面自检通过，生成 14 张界面图。另运行了 4 个更新安装夹具及 9 个附件复核夹具，均通过。三项网络行为的实机窗口与回环测试来自同一套产品源码的开发构建，条件与未知项见[脱敏验收报告](ACCEPTANCE-macos-claude-master-1.9.9-baseline.md)。Intel 实体机、真实官方客户端的公网出口及用户现场覆盖安装仍未验证。
 
 ## macOS 对照 Windows 1.9.9 真机验收（2026-12-03，dev 开发构建）
 
