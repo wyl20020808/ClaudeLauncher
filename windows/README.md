@@ -1,3 +1,9 @@
+## Windows 2.0.0 · 启动状态与会话同步
+
+Windows 暂时读不到 Claude 进程路径时，启动器按 PID 和创建时间补查。等待确认期间会阻止重复启动，识别到窗口后显示“已打开”。
+
+会话同步兼容 Claude Desktop 18.57950.1.0 的 Code 记录和旧格式。替换按会话 UUID 匹配，大小写均可，保留原记录文件、字段和侧栏 ID，仅更新标题和最后活动时间。目标记录类型未知或同一 UUID 有多条记录时停止替换。
+
 ## Windows 1.9.9 · Claude Master 网络记录
 
 只核查美国代理时，选择实际 Clash 日志，填写 `US=实际节点名`。显式代理另填本机入口，TUN 模式留空。先开始记录，再冷启动 Claude，预览首页可看当时入口是否监听、首批连接选择及证据不足之处。无需选择具体账号。[启动核验说明](../docs/CLAUDE-MASTER.md)
@@ -193,6 +199,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
 - 01 不传覆盖参数，并从子进程环境中移除 `CLAUDE_CONFIG_DIR`；02 为 `%APPDATA%\Claude-Second`；03～10 为 `%APPDATA%\Claude-Profile-NN`。02～10 传 `--user-data-dir`，并设置 `CLAUDE_CONFIG_DIR=<数据目录>\ClaudeCodeConfig`（不存在时创建）。
 - 只认官方安装路径：MSIX `WindowsApps\Claude_*\app`、`AnthropicClaude`、`Programs\Claude`、`Program Files`。参数含 `--type=` 的进程排除；Claude Code CLI 虽然也叫 `claude.exe`，按路径排除。未管理目录的官方主进程计入扫描（用于登录保护准入），但不显示为账号。
 - `--user-data-dir` 重复、缺值或为相对路径时拒绝识别。任一官方进程无法读取命令行时整体暂停，不启动、不结束进程。不读取进程环境变量。
+- 启动时若显示“启动状态待确认”，请等待自动刷新。Windows 有时只能先提供部分进程信息。启动器会按 PID 和创建时间补查映像路径，必要时重读一次进程清单；识别到窗口后显示已打开。若持续提示信息不完整，再核对 Claude 和启动器是否均以普通用户身份运行。
 - 同一账号存在多个主进程时报错，不激活、不结束。
 - 界面只显示本机已有账号（任一候选目录存在、运行中、启动中或检查中），紧凑排列；无账号时显示空状态；“新建实例”取 01～10 中最小的未使用编号。
 - 打开账号：先在后台递归检查存储（卡片显示“检查中”，同账号禁止重复打开/删除），完成后重新扫描，核对原 PID、登录保护状态；原 PID 退出或被替换时报错，不自动重启、不切换 PID。启动前再快速复查目录链与顶层存储项。启动中禁用按钮，35 秒内未出现主进程窗口则报告。

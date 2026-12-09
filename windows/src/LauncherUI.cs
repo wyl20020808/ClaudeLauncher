@@ -1874,7 +1874,7 @@ namespace ClaudeLauncher {
                 bool hasData = HasData(n), isChecking = checking.Contains(n), starting = pending.ContainsKey(n), incomplete = incompleteDeletes.Contains(n);
                 bool visible = incomplete || Core.Visible(n, instances, busy, x => x == n && hasData);
                 bool broken = !healthy || errors.ContainsKey(n) || incomplete;
-                string state = !healthy ? "状态读取失败" : incomplete ? "删除未完成 · 请重试删除" : isChecking ? "正在检查…" : starting ? "正在启动…" :
+                string state = !healthy && starting ? "启动状态待确认" : !healthy ? "状态读取失败" : incomplete ? "删除未完成 · 请重试删除" : isChecking ? "正在检查…" : starting ? "正在启动…" :
                     found.Count > 1 ? "运行中 · 多个实例，请检查" : found.Count == 1 ? "运行中" : errors.ContainsKey(n) ? "未运行 · 操作失败" : "未运行";
                 string dot = broken ? "#D0533F" : starting || isChecking ? "#E0A23A" : found.Count > 0 ? "#3BAA6E" : "#B9B1A7";
                 Card card = cards[n];
@@ -2267,16 +2267,19 @@ namespace ClaudeLauncher {
                 if (String.IsNullOrEmpty(found) || !File.Exists(found)) found = await Task.Run(() => Core.FindExecutable(latest));
                 if (closed) return false;
                 if (generation != scanGeneration) return await latestScan;
+                if (!healthy && pending.Count == 0) Message("选择一个账号。已运行的账号会直接切回原窗口。", false);
                 Apply(latest); executable = found;
                 lastRefreshError = ""; scanError = null;
-                if (!healthy) Message("选择一个账号。已运行的账号会直接切回原窗口。", false);
                 healthy = true;
             } catch (Exception error) {
                 if (closed) return false;
                 if (generation != scanGeneration) superseded = true;
                 else {
                     if (lastRefreshError != error.Message) { Diagnostics.Error("refresh_error", error); lastRefreshError = error.Message; }
-                    healthy = false; scanError = error.Message; Message(error.Message, true);
+                    healthy = false; scanError = error.Message;
+                    bool waiting = error is IncompleteProcessInfoException &&
+                        pending.Values.Any(start => DateTime.UtcNow - start < TimeSpan.FromMinutes(1));
+                    Message(waiting ? "正在等待 Windows 提供完整的进程信息，以确认 Claude 是否已打开。" : scanError, !waiting);
                 }
             }
             if (superseded) return await latestScan;

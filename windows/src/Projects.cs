@@ -64,7 +64,13 @@ namespace ClaudeLauncher {
                 }
             }
             internal string Parse() {
-                if(Next()!=123||Quoted()!="sessionId"||Next()!=58) throw new IOException("记录格式不支持"); Quoted();
+                if(Next()!=123) throw new IOException("记录格式不支持");
+                string first=Quoted();
+                if(first=="recordKind") {
+                    if(Next()!=58||Quoted()!="ccd"||Next()!=44) throw new IOException("记录类型不支持");
+                    first=Quoted();
+                }
+                if(first!="sessionId"||Next()!=58) throw new IOException("记录格式不支持"); Quoted();
                 if(Next()!=44) throw new IOException("记录格式不支持"); string key=Quoted();
                 if(key=="cliSessionId") { if(Next()!=58) throw new IOException(); Quoted(); if(Next()!=44) throw new IOException(); key=Quoted(); }
                 if(key!="cwd"||Next()!=58) throw new IOException("记录字段顺序不支持"); string cwd=Quoted();

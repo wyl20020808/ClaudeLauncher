@@ -17,6 +17,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace ClaudeLauncher {
     // Number 0 表示未管理目录的官方主进程；辅助进程不进入列表。
@@ -57,6 +58,10 @@ namespace ClaudeLauncher {
         }
     }
 
+    internal sealed class IncompleteProcessInfoException : InvalidOperationException {
+        internal IncompleteProcessInfoException() : base("Windows 暂未提供完整的 Claude 进程信息。请稍后刷新；若持续出现，请核对 Claude 和启动器是否都以普通用户身份运行。") {}
+    }
+
     public static class Core {
         public static string Root { get { return KnownFolderPaths.Get(Environment.SpecialFolder.ApplicationData); } }
         public static string Folder(int number, string root) {
@@ -84,7 +89,7 @@ namespace ClaudeLauncher {
         }
         // 返回 1～10；0 表示辅助进程或未管理目录。重复、缺值、相对路径一律拒绝。
         public static int NumberFromCommand(string command, string root, string local) {
-            if (String.IsNullOrEmpty(command)) throw new InvalidOperationException("无法读取 Claude 启动信息，请关闭管理员权限的 Claude 后重试。");
+            if (String.IsNullOrEmpty(command)) throw new IncompleteProcessInfoException();
             string[] args = SplitCommand(command);
             if (args.Skip(1).Any(a => a.StartsWith("--type=", StringComparison.Ordinal))) return 0;
             string directory = null; int found = 0;
@@ -118,7 +123,14 @@ namespace ClaudeLauncher {
             using(var master=Process.GetCurrentProcess())session=master.SessionId;
             string parent=monitorChildren ? ", ParentProcessId" : "";
             using (var query = new ManagementObjectSearcher("SELECT ProcessId, ExecutablePath, CommandLine, CreationDate"+parent+" FROM Win32_Process WHERE Name='claude.exe' AND SessionId=" + session))
-            using (var rows = query.Get())return ParseScan(rows,Root,ProfileDeletion.Local,monitorChildren);
+                return ScanWithRetry(() => {
+                    using (var rows = query.Get()) return ParseScan(rows,Root,ProfileDeletion.Local,monitorChildren);
+                });
+        }
+        internal static List<Instance> ScanWithRetry(Func<List<Instance>> read) {
+            // WMI can list a process before its metadata is available or as it exits. Never merge snapshots.
+            try { return read(); }
+            catch (IncompleteProcessInfoException) { return read(); }
         }
         internal static List<Instance> ParseScan(ManagementObjectCollection rows,string roaming,string local,bool monitorChildren) {
             var result=new List<Instance>();
@@ -168,7 +180,11 @@ namespace ClaudeLauncher {
         }
         static Instance ParseScanRow(ManagementObject row,string roaming,string local,List<MonitorChild> children,ref bool partial) {
             string path = row["ExecutablePath"] as string;
-            if (String.IsNullOrEmpty(path)) throw new InvalidOperationException("无法检查一个 Claude 进程。请用普通用户权限运行 Claude 和启动器。");
+            if (String.IsNullOrEmpty(path)) {
+                string birth = row["CreationDate"] as string;
+                if (birth == null) throw new IncompleteProcessInfoException();
+                path = Native.ReadProcessImage(Convert.ToInt32(row["ProcessId"]), ManagementDateTimeConverter.ToDateTime(birth).ToUniversalTime());
+            }
             if (!IsDesktop(path)) return null;
             string command = row["CommandLine"] as string;
             if (command != null && IsHelper(command)) {
@@ -342,6 +358,25 @@ namespace ClaudeLauncher {
     }
 
     public static class Native {
+        [DllImport("kernel32.dll")]
+        static extern SafeFileHandle OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")]
+        static extern bool GetProcessTimes(SafeFileHandle process, out long created, out long exited, out long kernel, out long user);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+        static extern bool QueryFullProcessImageName(SafeFileHandle process, uint flags, StringBuilder path, ref int length);
+
+        internal static string ReadProcessImage(int pid, DateTime startedUtc) {
+            using (var process = OpenProcess(0x1000, false, pid)) { // PROCESS_QUERY_LIMITED_INFORMATION
+                long created, exited, kernel, user;
+                if (process.IsInvalid || !GetProcessTimes(process, out created, out exited, out kernel, out user) ||
+                    exited != 0 || DateTime.FromFileTimeUtc(created).Ticks / 10 != startedUtc.Ticks / 10)
+                    throw new IncompleteProcessInfoException();
+                var path = new StringBuilder(32768);
+                int length = path.Capacity;
+                if (!QueryFullProcessImageName(process, 0, path, ref length) || length == 0) throw new IncompleteProcessInfoException();
+                return path.ToString();
+            }
+        }
         delegate bool EnumProc(IntPtr window, IntPtr parameter);
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);

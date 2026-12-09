@@ -5,10 +5,10 @@
 ; （%APPDATA%\Claude-*、%LOCALAPPDATA%\Claude-Data、商店版 Packages 目录）或启动器日志/状态目录。
 
 #ifndef AppVersion
-  #define AppVersion "1.9.9"
+  #define AppVersion "2.0.0"
 #endif
 #ifndef FileVersion
-  #define FileVersion "1.9.9.0"
+  #define FileVersion "2.0.0.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\artifacts\bin\ClaudeLauncher.exe"

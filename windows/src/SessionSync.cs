@@ -177,6 +177,10 @@ namespace ClaudeLauncher {
                                         record = Json().DeserializeObject(new UTF8Encoding(false, true).GetString(data, 0, count)) as Dictionary<string, object>;
                                     }
                                 } catch (IOException) { unreadable = true; } catch (UnauthorizedAccessException) { unreadable = true; } catch (ArgumentException) { } catch (InvalidOperationException) { }
+                                if (record != null && record.ContainsKey("recordKind") && Str(record, "recordKind") != "ccd") {
+                                    if (scan != null) scan.Invalid++;
+                                    continue;
+                                }
                                 string id = Str(record, "cliSessionId"), cwd = Str(record, "cwd"); Guid guid;
                                 if (id == null || cwd == null || id.Length != 36 || !Guid.TryParse(id, out guid)) { if (scan != null) { if (unreadable) scan.Unreadable++; else scan.Invalid++; } continue; }
                                 if (True(record, "isArchived")) { if (scan != null) scan.Archived.Add(new KeyValuePair<string, string>(id.ToLowerInvariant(), cwd)); continue; }
@@ -533,7 +537,15 @@ namespace ClaudeLauncher {
         }
 
         // ---- 格式兼容（SPEC 写入）：不按版本号放行；目标已有记录时，至少一条须是已知格式，否则视为官方格式已变，拒绝写入 ----
-        static readonly Regex KnownRecord = new Regex("^\\s*\\{\\s*\"sessionId\"\\s*:\\s*\"[^\"\\\\]{1,64}\"\\s*,\\s*\"cliSessionId\"\\s*:\\s*\"[^\"\\\\]{1,64}\"\\s*,\\s*\"cwd\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*,\\s*\"originCwd\"\\s*:");
+        const string RecordStart = @"^\s*\{\s*";
+        const string KindKey = @"""recordKind""\s*:\s*";
+        const string SidebarField = @"""sessionId""\s*:\s*""[^""\\]{1,64}""\s*,\s*";
+        const string CliKey = @"""cliSessionId""\s*:\s*";
+        static readonly Regex KnownRecord = new Regex(RecordStart + "(?:" + KindKey + @"""ccd""\s*,\s*)?" + SidebarField +
+            CliKey + @"""[^""\\]{1,64}""\s*,\s*""cwd""\s*:\s*""(?:[^""\\]|\\.)*""\s*,\s*""originCwd""\s*:");
+        // Lookup must also identify unsupported types. Only known Code records may be read in full.
+        static readonly Regex RecordHead = new Regex(RecordStart + "(?:" + KindKey + @"""(?<kind>[^""\\]*)""\s*,\s*)?" + SidebarField +
+            "(?:" + CliKey + @"(?:""(?<id>[^""\\]{1,64})""|null(?=\s*[,}]))|""cwd""\s*:)");
         internal static bool FormatKnown(string records) {
             try { return FormatKnownIn(records); } catch (IOException) { return false; } catch (UnauthorizedAccessException) { return false; }
         }
@@ -708,12 +720,12 @@ namespace ClaudeLauncher {
         }
 
         // ---- 替换（SPEC 写入）：目标会话 ID 不变，旧版本进回收站 ----
-        static readonly Regex RecordHead = new Regex("^\\s*\\{\\s*\"sessionId\"\\s*:\\s*\"[^\"\\\\]{1,64}\"\\s*,\\s*\"cliSessionId\"\\s*:\\s*\"([^\"\\\\]{1,64})\"");
-        static readonly string[] RecordKeys = { "sessionId", "cliSessionId", "cwd", "originCwd", "title", "createdAt", "lastActivityAt", "isArchived" };
+        static readonly string[] RecordKeys = { "recordKind", "sessionId", "cliSessionId", "cwd", "originCwd", "title", "createdAt", "lastActivityAt", "isArchived" };
         // 按 cliSessionId 找目标自己的记录（官方建的记录名字可能不是 local_<ID>.json）；其他记录只读开头 512 字节。
         // 打不开、链接、多链接、过大或解析失败的 local_*.json 都设 unsafeFile：它可能就是这一条。
         static string RecordFor(string records, string session, out Dictionary<string, object> value, out bool unsafeFile) {
             value = null; unsafeFile = false;
+            string found = null;
             foreach (string path in Directory.EnumerateFileSystemEntries(records, "local_*")) {
                 string name = Path.GetFileName(path);
                 if (!name.EndsWith(".json", StringComparison.Ordinal)) continue;
@@ -724,17 +736,24 @@ namespace ClaudeLauncher {
                     var head = new byte[(int)Math.Min(512, stream.Length)]; int count = 0, n;
                     while (count < head.Length && (n = stream.Read(head, count, head.Length - count)) > 0) count += n;
                     Match match = RecordHead.Match(Encoding.UTF8.GetString(head, 0, count));
-                    if (!match.Success || match.Groups[1].Value != session) continue;
+                    if (!match.Success) { unsafeFile = true; return null; }
+                    Group kind = match.Groups["kind"];
+                    bool knownKind = !kind.Success || kind.Value == "ccd";
+                    Group id = match.Groups["id"];
+                    if (!id.Success && !knownKind) { unsafeFile = true; return null; }
+                    if (!id.Success || !String.Equals(id.Value, session, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (found != null || !knownKind) { unsafeFile = true; return null; }
                     stream.Seek(0, SeekOrigin.Begin);
                     var data = new byte[stream.Length]; count = 0;
                     while (count < data.Length && (n = stream.Read(data, count, data.Length - count)) > 0) count += n;
                     try { value = Json().DeserializeObject(new UTF8Encoding(false, true).GetString(data, 0, count)) as Dictionary<string, object>; }
                     catch (ArgumentException) { } catch (InvalidOperationException) { }
-                    if (value == null) { unsafeFile = true; return null; }
-                    return name;
+                    if (value == null || !String.Equals(Str(value,"cliSessionId"), session, StringComparison.OrdinalIgnoreCase) ||
+                        (value.ContainsKey("recordKind") && Str(value,"recordKind") != "ccd")) { unsafeFile = true; return null; }
+                    found = name;
                 }
             }
-            return null;
+            return found;
         }
         // 分组指令用：写入后按 cliSessionId 查目标记录里的侧栏 ID（替换时沿用的官方记录可能不是 local_<ID>）。查不到返回 null。
         internal static string SidebarId(IEnumerable<string> profiles, string organization, string session) {
@@ -773,7 +792,7 @@ namespace ClaudeLauncher {
                     if (expected != null && (expected.Stamp != info.LastWriteTimeUtc.Ticks || expected.Size != info.Length)) return "目标账号里的这条会话刚有变化，未替换。";
                     Dictionary<string, object> existing; bool unsafeFile;
                     string recordName = RecordFor(records, session, out existing, out unsafeFile);
-                    if (unsafeFile) return "目标账号的记录目录里有无法安全读取的文件，未替换。";
+                    if (unsafeFile) return "无法安全确认目标会话对应的记录，未替换。";
                     // 这个名字下是另一条会话的记录，不能覆盖。
                     if (recordName == null && (File.Exists(Path.Combine(records, freshName)) || Directory.Exists(Path.Combine(records, freshName)))) return "目标账号里已有同名记录，但不属于这条会话，未替换。";
                     byte[] recordBytes = record;

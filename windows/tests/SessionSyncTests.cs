@@ -393,6 +393,14 @@ internal static class SessionSyncTests {
         Check(!SessionSync.FormatKnown(formats), "only unknown records is incompatible");
         File.WriteAllText(Path.Combine(formats, "local_b.json"), "{\"sessionId\":\"local_x\",\"cliSessionId\":\"x\",\"cwd\":\"D:\\\\a \\\"b\\\"\",\"originCwd\":\"D:\\\\a\",\"title\":\"t\"}");
         Check(SessionSync.FormatKnown(formats), "one known record is enough");
+        string typedSeed = "{\"recordKind\":\"ccd\",\"sessionId\":\"local_fixture\",\"cliSessionId\":\"" + Guid.NewGuid() + "\",\"cwd\":\"D:\\\\p\",\"originCwd\":\"D:\\\\p\"}";
+        string typedPath = Path.Combine(records, "local_fixture.json");
+        File.WriteAllText(typedPath, typedSeed.Replace("\"ccd\"", "\"other\""));
+        Check(!SessionSync.FormatKnown(records), "unrecognized record kind cannot authorize a write");
+        File.WriteAllText(typedPath, typedSeed);
+        Check(SessionSync.FormatKnown(records), "target containing only an 18.57950 Code record");
+        using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(typedSeed)))
+            Check(Projects.ReadPrefix(stream) == @"D:\p", "new Code prefix resolves its project");
         string unreadable = Path.Combine(root, "unreadable"); Directory.CreateDirectory(unreadable);
         using (var big = new FileStream(Path.Combine(unreadable, "local_c.json"), FileMode.CreateNew)) { var known = Encoding.UTF8.GetBytes("{\"sessionId\":\"local_x\",\"cliSessionId\":\"x\",\"cwd\":\"D:\\\\a\",\"originCwd\":\"D:\\\\a\"}"); big.Write(known, 0, known.Length); big.SetLength(8L * 1024 * 1024 + 1); }
         Check(!SessionSync.FormatKnown(unreadable), "records that cannot be opened count as unknown, not as none");
@@ -439,6 +447,12 @@ internal static class SessionSyncTests {
         var listed = SessionSync.List(config, listProfiles, new[] { project });
         Check(listed.Count == 3 && listed.Any(r => r.Id == sourceId && r.Title == "原标题" && r.Path == source) && listed.All(r => r.ProjectPath == project), "lists recorded sessions of the project with tail title");
         Check(!listed.Any(r => r.Id == archivedId), "archived sessions are not listed");
+        string kindFile = Path.Combine(listRecords, "local_kind.json");
+        File.WriteAllText(kindFile, typedSeed.Replace("\"ccd\"", "\"other\""));
+        var kindStats = new SyncScan();
+        SessionSync.ListWith(config, listProfiles, new[] { project }, kindStats);
+        Check(kindStats.Invalid == 1, "source list rejects an explicitly different record kind");
+        File.Delete(kindFile);
         Check(listed.Any(r => r.Id == worktreeId), "a worktree inside the project belongs to it");
         var nested = SessionSync.List(config, listProfiles, new[] { project, sub });
         Check(nested.Count == 3 && nested.Single(r => r.Id == subId).ProjectPath == sub && nested.Count(r => r.ProjectPath == project) == 2, "a session goes to the deepest project only");
@@ -516,6 +530,10 @@ internal static class SessionSyncTests {
         string target = Path.Combine(config, "projects", "new-project-slug"), jsonlFile = Path.Combine(target, clean.SessionId + ".jsonl"), recordFile = Path.Combine(records, "local_" + clean.SessionId + ".json");
         string[] profiles = { profile };
         Func<string> safe = () => null; int calls;
+        File.WriteAllText(typedPath, typedSeed.Replace("\"ccd\"", "\"other\""));
+        Check(SessionSync.Publish(profiles, null, config, "new-project-slug", clean.SessionId, clean.Jsonl, clean.Record, safe) != null &&
+            !File.Exists(jsonlFile) && !File.Exists(recordFile), "unknown-only target refuses the actual publish");
+        File.WriteAllText(typedPath, typedSeed);
         Check(SessionSync.Publish(profiles, null, config, "new-project-slug", clean.SessionId, clean.Jsonl, clean.Record, () => "running") == "running" && !File.Exists(jsonlFile), "running target refused");
         calls = 0; Check(SessionSync.Publish(profiles, null, config, "new-project-slug", clean.SessionId, clean.Jsonl, clean.Record, () => ++calls >= 2 ? "started" : null) == "started", "target started before the transcript is published");
         Check(!File.Exists(jsonlFile) && !File.Exists(recordFile), "late guard failure leaves neither file");
@@ -533,6 +551,8 @@ internal static class SessionSyncTests {
             Check(security.AreAccessRulesProtected && rules.Count == 1 && rules[0].IdentityReference.Equals(me), "private file: " + Path.GetFileName(file));
         }
         Check(SessionSync.Publish(profiles, null, config, "new-project-slug", clean.SessionId, Encoding.UTF8.GetBytes("other"), clean.Record, safe) != null && File.ReadAllBytes(jsonlFile).SequenceEqual(clean.Jsonl), "never overwrites the transcript");
+        Check(File.ReadAllText(typedPath) == typedSeed, "publish into a new-format target preserves its original Code record");
+        File.Delete(typedPath);
         Check(Directory.GetFiles(target).Length == 1 && Directory.GetFiles(records).Length == 1, "no temporary files left");
         Check(SessionSync.Publish(profiles, null, config, "..\\escape", Guid.NewGuid().ToString(), clean.Jsonl, clean.Record, safe) != null && SessionSync.Publish(profiles, null, config, "x", "not-a-guid", clean.Jsonl, clean.Record, safe) != null, "invalid slug or session id refused");
         Check(SessionSync.Publish(new[] { Path.Combine(root, "missing") }, null, config, "x", Guid.NewGuid().ToString(), clean.Jsonl, clean.Record, safe) != null, "no record directory refused");
@@ -559,7 +579,7 @@ internal static class SessionSyncTests {
         // 英文：Windows 动态拼出的文字都能对上词条，也不提 Mac。
         int language = Appearance.Language; Appearance.Language = 1;
         try {
-            foreach (string chinese in new[] { "已选 2 条", "账号 02（运行中）", "账号 02 · 10/31 12:05", "预览：同步 3 条会话到账号 02", "会话同步：账号 02 新增 1 条，替换 0 条，共选择 3 条", "共 12 KB。脱敏只认固定格式，其他私人信息请自己看一遍。", "3 条无法处理，不会同步：", "3 条无法处理，没有同步。", "已写入 2 条。打开账号 02 后，它们会出现在侧栏，标题后带“同步”和时间。第一条消息由你发送；如果项目还没被该账号信任，发送时官方会请你确认。", "打开账号 02", "展开或折叠：demo", "目标账号的会话记录格式与启动器不兼容（Claude 可能改了格式），未写入。", "目标账号的会话目录不属于当前用户，未写入。", "保留 4 条消息，2 条工具说明。\n丢弃：1 个工具结果、1 个思考块、0 张图片、0 行子代理记录、2 行非主链记录。\n替换：1 处邮箱／密钥／令牌，1 个项目外路径。", "图文说明，随时翻阅。文档在本机打开，不联网。", "账号 02 · 10/31 12:05", "有更新", "已是最新", "新增", "其中 2 条会替换账号 03 里的旧版本，旧版本移到回收站。替换后那边也只剩清理内容，没有工具结果和图片。", "目标账号有多套账号／组织记录，要读到它当前的组织才能确定写入位置，但这次没有读到（Organization key unavailable）。", "无法把旧版本移到回收站，未替换。", "新版本发布失败，旧版本保留在同目录的 .claude-launcher-old-ab12，需要手动改回原名。", "旧版本没能移到回收站，保留在同目录的 .claude-launcher-old-ab12。", "会话关联记录无法读取，本次不保存关联：bad", "账号 03 已准备好", "要把其他账号的项目和会话同步过来吗？默认勾选全部原始会话，之前同步过的副本不勾选；可以调整，写入前还会预览。\n\n写入的是清理副本：只保留对话文字和工具请求说明。\n\n选“以后再说”不再提示，之后可以在项目页点“同步会话…”。", "选择并同步…", "以后再说", "暂时不能同步", "无法同步到这个账号", "没有确定写入位置，未写入。", "没有写入会话", "已写入 0 条。", "目标账号的记录目录已变化或不安全，未写入。请重新同步。", "目标账号还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。", "目标账号当前的组织还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。", "组织密钥不可用", "组织记录正在更新", "当前组织有歧义", "未找到当前组织", "组织格式不支持", "目标账号里的这条会话比来源更新，未替换。", "目标账号里已有同名记录，但不属于这条会话，未替换。", "目标账号的记录目录里有无法安全读取的文件，未替换。", "目标账号里的这条会话刚有变化，未替换。", "无法更新目标账号的记录，未替换。", "无法原子发布新文件，旧版本已放回。", "目标账号里的旧版本无法安全打开，未替换。", "把会话清理后同步到另一个账号接着聊。不带账号信息，不合并；同步过的会话以最新版本为准，直接替换另一边的旧版本。", "为勾选的会话各生成一份清理副本放到目标账号：只保留对话文字和工具请求说明，不带账号信息、权限、工具结果和图片。同步过的会话按最新版本为准：有变动时直接替换目标里的旧版本（旧版本移到回收站），没变动的不可勾选。写入前可以预览。", "官方按钮未显示五小时，按 0% 显示" }) {
+            foreach (string chinese in new[] { "已选 2 条", "账号 02（运行中）", "账号 02 · 10/31 12:05", "预览：同步 3 条会话到账号 02", "会话同步：账号 02 新增 1 条，替换 0 条，共选择 3 条", "共 12 KB。脱敏只认固定格式，其他私人信息请自己看一遍。", "3 条无法处理，不会同步：", "3 条无法处理，没有同步。", "已写入 2 条。打开账号 02 后，它们会出现在侧栏，标题后带“同步”和时间。第一条消息由你发送；如果项目还没被该账号信任，发送时官方会请你确认。", "打开账号 02", "展开或折叠：demo", "目标账号的会话记录格式与启动器不兼容（Claude 可能改了格式），未写入。", "目标账号的会话目录不属于当前用户，未写入。", "保留 4 条消息，2 条工具说明。\n丢弃：1 个工具结果、1 个思考块、0 张图片、0 行子代理记录、2 行非主链记录。\n替换：1 处邮箱／密钥／令牌，1 个项目外路径。", "图文说明，随时翻阅。文档在本机打开，不联网。", "账号 02 · 10/31 12:05", "有更新", "已是最新", "新增", "其中 2 条会替换账号 03 里的旧版本，旧版本移到回收站。替换后那边也只剩清理内容，没有工具结果和图片。", "目标账号有多套账号／组织记录，要读到它当前的组织才能确定写入位置，但这次没有读到（Organization key unavailable）。", "无法把旧版本移到回收站，未替换。", "新版本发布失败，旧版本保留在同目录的 .claude-launcher-old-ab12，需要手动改回原名。", "旧版本没能移到回收站，保留在同目录的 .claude-launcher-old-ab12。", "会话关联记录无法读取，本次不保存关联：bad", "账号 03 已准备好", "要把其他账号的项目和会话同步过来吗？默认勾选全部原始会话，之前同步过的副本不勾选；可以调整，写入前还会预览。\n\n写入的是清理副本：只保留对话文字和工具请求说明。\n\n选“以后再说”不再提示，之后可以在项目页点“同步会话…”。", "选择并同步…", "以后再说", "暂时不能同步", "无法同步到这个账号", "没有确定写入位置，未写入。", "没有写入会话", "已写入 0 条。", "目标账号的记录目录已变化或不安全，未写入。请重新同步。", "目标账号还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。", "目标账号当前的组织还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。", "组织密钥不可用", "组织记录正在更新", "当前组织有歧义", "未找到当前组织", "组织格式不支持", "目标账号里的这条会话比来源更新，未替换。", "目标账号里已有同名记录，但不属于这条会话，未替换。", "无法安全确认目标会话对应的记录，未替换。", "目标账号里的这条会话刚有变化，未替换。", "无法更新目标账号的记录，未替换。", "无法原子发布新文件，旧版本已放回。", "目标账号里的旧版本无法安全打开，未替换。", "把会话清理后同步到另一个账号接着聊。不带账号信息，不合并；同步过的会话以最新版本为准，直接替换另一边的旧版本。", "为勾选的会话各生成一份清理副本放到目标账号：只保留对话文字和工具请求说明，不带账号信息、权限、工具结果和图片。同步过的会话按最新版本为准：有变动时直接替换目标里的旧版本（旧版本移到回收站），没变动的不可勾选。写入前可以预览。", "官方按钮未显示五小时，按 0% 显示" }) {
                 string english = Appearance.Text(chinese);
                 Check(!System.Text.RegularExpressions.Regex.IsMatch(english, @"[一-鿿]") && !english.Contains("Mac") && !english.Contains("Trash"), "English text for: " + chinese + " => " + english);
             }
@@ -595,7 +615,7 @@ internal static class SessionSyncTests {
     // 替换、关联、多组织定位（macOS 1.7.22～1.8.0）。只用临时目录里的合成文件。
     static void Versions(string root, string project, string home, string source, string folder, string config, string profile, string records) {
         string[] profiles = { profile }; Func<string> safe = () => null;
-        string slug = SessionSync.Slug(project), keep = Guid.NewGuid().ToString(), keepFile = Path.Combine(folder, keep + ".jsonl");
+        string slug = SessionSync.Slug(project), keep = "abcdef01-2345-4678-9abc-def012345678", keepFile = Path.Combine(folder, keep + ".jsonl");
         var refreshed = SessionSync.Clean(source, project, home, keep);
         Check(refreshed.SessionId == keep && refreshed.Replaces && Encoding.UTF8.GetString(refreshed.Jsonl).Contains(keep), "replacement keeps the target ID");
         Check(refreshed.Stamp == File.GetLastWriteTimeUtc(source).Ticks, "clean reports the source version in ticks");
@@ -621,10 +641,10 @@ internal static class SessionSyncTests {
         string elsewhere = Path.Combine(root, "official.json"), hard = Path.Combine(records, "local_hardlink.json");
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c mklink /H \"" + hard + "\" \"" + elsewhere + "\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }).WaitForExit();
         Check(File.Exists(hard), "hard link fixture");
-        Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) == "目标账号的记录目录里有无法安全读取的文件，未替换。" && oldKept() && File.ReadAllText(elsewhere) == recordFor(keep), "hard-linked record is refused");
+        Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) == "无法安全确认目标会话对应的记录，未替换。" && oldKept() && File.ReadAllText(elsewhere) == recordFor(keep), "hard-linked record is refused");
         File.Delete(hard);
         string big = Path.Combine(records, "local_big.json"); using (var stream = File.Create(big)) stream.SetLength(9L * 1024 * 1024);
-        Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) == "目标账号的记录目录里有无法安全读取的文件，未替换。" && oldKept(), "oversized record is refused");
+        Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) == "无法安全确认目标会话对应的记录，未替换。" && oldKept(), "oversized record is refused");
         File.Delete(big);
         File.Move(elsewhere, officialRecord);
         // 写好临时文件后目标变了：停止，什么都不动。
@@ -654,8 +674,44 @@ internal static class SessionSyncTests {
         var freshRecord = new JavaScriptSerializer().DeserializeObject(Encoding.UTF8.GetString(refreshed.Record)) as Dictionary<string, object>;
         Check((string)fields["model"] == "TARGETMODEL" && (string)fields["sessionId"] == "local_other" && (string)fields["title"] == (string)freshRecord["title"] && Convert.ToInt64(fields["lastActivityAt"]) == Convert.ToInt64(freshRecord["lastActivityAt"]) && merged.StartsWith("{\"sessionId\":\"local_other\",\"cliSessionId\":"), "target record keeps its fields, only title and time change, known ones first");
         Check(!File.Exists(Path.Combine(records, "local_" + keep + ".json")), "no second record for the same session");
+        string upper = keep.ToUpperInvariant();
+        string typedTarget = "{\"recordKind\":\"ccd\"," + recordFor(upper).Substring(1).Replace(Quote(@"D:\p"), Quote(project));
+        string unknownTarget = typedTarget.Replace("\"ccd\"", "\"other\"");
+        File.WriteAllBytes(keepFile, oldBytes);
+        File.WriteAllText(officialRecord, typedTarget);
+        var listedTarget = SessionSync.List(config, profiles, new[] { project }).Single(r => r.Id == keep);
+        var expectedVersion = new SyncVersion { Id = listedTarget.Id, Size = listedTarget.Size, Stamp = listedTarget.Stamp };
+        File.WriteAllText(officialRecord, unknownTarget);
+        Check(SessionSync.FormatKnown(records), "mixed directory passes the directory-level format check");
+        Check(SessionSync.Replace(profiles, null, config, slug, expectedVersion.Id, refreshed.Jsonl, refreshed.Record, later, toBin, safe, expectedVersion) != null &&
+            oldKept() && File.ReadAllText(officialRecord) == unknownTarget && !File.Exists(foreign) && SessionSync.SidebarId(profiles, null, keep) == null,
+            "matching unknown kind under another filename blocks replacement without writing");
+        File.WriteAllText(officialRecord, typedTarget);
+        File.WriteAllText(foreign, recordFor(keep));
+        Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) != null &&
+            oldKept() && File.ReadAllText(officialRecord) == typedTarget && File.ReadAllText(foreign) == recordFor(keep) && SessionSync.SidebarId(profiles, null, keep) == null,
+            "existing duplicate IDs are ambiguous even with different casing");
+        File.Delete(foreign);
+        string unrelated = Path.Combine(records, "local_unrelated.json");
+        File.WriteAllText(unrelated, unknownTarget.Replace(upper, Id(97)));
+        File.WriteAllText(Path.Combine(records, "local_unstarted.json"), "{\"sessionId\":\"local_unstarted\",\"cwd\":" + Quote(project) + "}");
+        File.WriteAllText(Path.Combine(records, "local_null.json"), "{\"recordKind\":\"ccd\",\"sessionId\":\"local_null\",\"cliSessionId\":null,\"cwd\":" + Quote(project) + "}");
+        Check(SessionSync.Replace(profiles, null, config, slug, expectedVersion.Id, refreshed.Jsonl, refreshed.Record, later, toBin, safe, expectedVersion) == null, "replace the listed typed Code record under its official filename");
+        string typed = File.ReadAllText(officialRecord);
+        var expectedRecord = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(typedTarget);
+        expectedRecord["title"] = freshRecord["title"]; expectedRecord["lastActivityAt"] = freshRecord["lastActivityAt"];
+        var actualRecord = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(typed);
+        Check(typed.StartsWith("{\"recordKind\":\"ccd\",\"sessionId\":") && actualRecord.Count == expectedRecord.Count &&
+            expectedRecord.All(p => actualRecord.ContainsKey(p.Key) && Object.Equals(p.Value, actualRecord[p.Key])) &&
+            SessionSync.SidebarId(profiles, null, keep) == "local_other" && !File.Exists(Path.Combine(records, "local_" + keep + ".json")),
+            "replacement preserves Code kind, target fields and sidebar ID without a second record");
+        Check(File.ReadAllBytes(keepFile).SequenceEqual(refreshed.Jsonl) && File.ReadAllText(unrelated) == unknownTarget.Replace(upper, Id(97)), "only the matched transcript and record change");
         // 没有记录时按新增写入记录。
         File.Delete(officialRecord); File.WriteAllBytes(keepFile, oldBytes);
+        File.WriteAllText(officialRecord, "{\"recordKind\":null,\"cliSessionId\":" + Quote(keep) + "}");
+        Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) != null &&
+            oldKept() && !File.Exists(foreign), "unidentifiable prefix is not evidence of a missing record");
+        File.Delete(officialRecord);
         Check(SessionSync.Replace(profiles, null, config, slug, keep, refreshed.Jsonl, refreshed.Record, later, toBin, safe) == null && File.ReadAllBytes(Path.Combine(records, "local_" + keep + ".json")).SequenceEqual(refreshed.Record), "missing record is added exclusively");
         File.Delete(Path.Combine(records, "local_" + keep + ".json"));
         // 写入后目标时间等于来源，两边读作同一版本；来回同步不叠加说明。

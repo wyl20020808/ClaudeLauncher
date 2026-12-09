@@ -97,6 +97,27 @@ public static class LauncherTests {
                 return LaunchRecord.FromChild(child,requested);
             };
             var external=start(2,"external");
+            using (var query = new System.Management.ManagementObjectSearcher(
+                "SELECT ProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId=" + external.ProcessId))
+            using (var rows = query.Get())
+            using (var row = rows.Cast<System.Management.ManagementObject>().Single()) {
+                row["ExecutablePath"] = null; // Only this in-memory copy of the fixture row.
+                var recovered = Core.ParseProcess(row, roaming, local);
+                Check(recovered.Number == 2 && external.Matches(recovered) && recovered.Executable == executable,
+                    "Missing WMI path recovered from the matching process handle");
+                row["CreationDate"] = System.Management.ManagementDateTimeConverter.ToDmtfDateTime(DateTime.Now.AddMinutes(-5));
+                int reads = 0;
+                try {
+                    Core.ScanWithRetry(() => { reads++; return new List<Instance> { Core.ParseProcess(row, roaming, local) }; });
+                    Check(false, "Mismatched creation time must block the scan");
+                } catch (IncompleteProcessInfoException) { Check(reads == 2, "Persistent incomplete identity retries once and blocks"); }
+                reads = 0;
+                var fresh = Core.ScanWithRetry(() => {
+                    if (++reads == 1) return new List<Instance> { Core.ParseProcess(row, roaming, local) };
+                    return new List<Instance>();
+                });
+                Check(reads == 2 && fresh.Count == 0, "Process disappeared on fresh scan");
+            }
             Func<List<Instance>> read=()=>{
                 snapshot.Clear();
                 foreach(var child in children) {
@@ -122,7 +143,20 @@ public static class LauncherTests {
             monitor.SetAutomatic(true);
             WaitForMonitor(()=>monitor.Recording,"Fixture recorder started after the independent account");
             click(1,"window");
-            typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            var scan = typeof(LauncherUI).GetMethod("ScanNow",flags);
+            var provider = ui.ScanProvider;
+            ui.ScanProvider = () => { throw new IncompleteProcessInfoException(); };
+            Func<bool> refresh = () => {
+                var task = (System.Threading.Tasks.Task<bool>)scan.Invoke(ui,null);
+                WaitForMonitor(() => task.IsCompleted, "Simulated launch refresh completed");
+                return task.GetAwaiter().GetResult();
+            };
+            var status = (TextBlock)typeof(LauncherUI).GetField("message",flags).GetValue(ui);
+            Check(!refresh() && status.Text.Contains("正在等待 Windows"), "Incomplete startup scan stays unknown and displays progress");
+            click(1,"tray");
+            Check(!refresh() && operations.SequenceEqual(new[]{"external-2","Master-1"}), "A repeat click during incomplete scans cannot launch or focus another instance");
+            ui.ScanProvider = provider;
+            Check(refresh() && status.Text.Contains("账号 01 已打开"), "Recovered scan keeps confirmed window status");
             click(1,"tray");
             click(2,"window");
             click(3,"tray");
@@ -159,7 +193,9 @@ public static class LauncherTests {
             var commands=File.ReadAllLines(file).Select(s=>new System.Web.Script.Serialization.JavaScriptSerializer()
                 .Deserialize<Dictionary<string,object>>(s)).Where(c=>c.ContainsKey("attempt")).ToList();
             var attempts=commands.GroupBy(c=>(string)c["attempt"]).ToList();
-            Check(attempts.Count==7,"Each click has a distinct attempt in the real journal");
+            Check(attempts.Count==8,"Each click has a distinct attempt in the real journal");
+            Check(attempts[1].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 操作失败"}),"The repeat click during an incomplete scan never dispatches a request");
+            attempts.RemoveAt(1);
             foreach(int i in new[]{0,3})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","启动调用已返回","已核实由 Master 启动"}),"One verified cold creation in each new slot");
             foreach(int i in new[]{1,2})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起激活请求","通过 Master 激活已有实例"}),"Activations never claim a second creation");
             Check((string)attempts[1].Last()["entryPoint"]=="tray" && (int)attempts[2].Last()["rootPid"]==external.ProcessId,"Entry point and real external PID");

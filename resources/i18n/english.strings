@@ -472,6 +472,9 @@
 "启动失败：35 秒内未发现主进程。请重试。" = "Launch failed: no main process within 35 seconds. Try again.";
 "账号 %02ld：%@" = "Account %02ld: %@";
 "状态读取失败" = "Status read failed";
+"启动状态待确认" = "Waiting for launch confirmation";
+"正在等待 Windows 提供完整的进程信息，以确认 Claude 是否已打开。" = "Waiting for Windows to provide enough process information to confirm that Claude opened.";
+"Windows 暂未提供完整的 Claude 进程信息。请稍后刷新；若持续出现，请核对 Claude 和启动器是否都以普通用户身份运行。" = "Windows has not provided complete Claude process information. Refresh shortly. If this persists, check that both Claude and the launcher are running as a standard user.";
 "正在检查…" = "Checking…";
 "启动响应超时" = "Launch timed out";
 "正在启动…" = "Starting…";
@@ -814,6 +817,7 @@
 "无法把旧版本移到废纸篓，未替换。" = "The old version could not be moved to the Trash. Nothing was replaced.";
 "无法更新目标账号的记录，未替换。" = "The target account's record could not be updated. Nothing was replaced.";
 "目标账号的记录目录里有无法安全读取的文件，未替换。" = "The target account's record folder holds a file that cannot be read safely. Nothing was replaced.";
+"无法安全确认目标会话对应的记录，未替换。" = "Could not safely identify the target session record. Nothing was replaced.";
 "目标账号里已有同名记录，但不属于这条会话，未替换。" = "The target account already has a record with this name for another session. Nothing was replaced.";
 "目标账号里的这条会话刚有变化，未替换。" = "This session just changed in the target account. Nothing was replaced.";
 "无法原子发布新文件，旧版本已放回。" = "The new version could not be published. The old version was put back.";
