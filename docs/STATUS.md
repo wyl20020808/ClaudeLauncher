@@ -6,7 +6,7 @@
 
 同一组账号 04 夹具从 1.8.9 和 1.9.0 的启动前弹窗入口分别执行六种情形。1.9.0 对普通目录、本账号绝对路径和相对路径通过；指向其他账号、另一账号指回本账号、目标缺失，均触发提示。测试在继续启动前结束。DMG 中 arm64 和 x86_64 两种架构均通过完整自检，14 个离屏界面通过。安装到本机后再次通过自检。原 1.8.9 已备份，官方 Claude 和真实账号未参与测试。
 
-`ClaudeLauncher-1.9.0.dmg` 共 13,396,154 字节，SHA-256 为 `dbc7d2d6d3d359ea953801766c570a320b8056c4dfb06844eac3c1386eef1fe4`。DMG 和应用沿用本机固定签名。Windows 沿用 2.0.1 安装包。
+`ClaudeLauncher-1.9.0.dmg` 共 13,396,154 字节，SHA-256 为 `dbc7d2d6d3d359ea953801766c570a320b8056c4dfb06844eac3c1386eef1fe4`。DMG 和应用沿用本机固定签名。Windows 沿用 2.0.1 安装包。两份当前附件已从 GitHub 取回，与本地安装包逐字节一致。[安装包草稿](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/untagged-694b495b4a300caae631)
 
 
 ## 2026-12-10 · macOS 1.8.9（build 40）、Windows 2.0.1 兼容修复
