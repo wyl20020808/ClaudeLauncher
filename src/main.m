@@ -5,6 +5,7 @@
 #import <sys/file.h>
 #import <unistd.h>
 #import <errno.h>
+#import <dirent.h>
 #import <stdatomic.h>
 #import <sys/stat.h>
 #import <Security/Security.h>
@@ -112,9 +113,11 @@ static NSString *SaveSupportReportFile(NSString *folder, NSString *text, NSDate 
     }
     close(fd); return path;
 }
+static NSString *ProfileDirectoryName(NSInteger n) {
+    return n == 1 ? @"Claude" : n == 2 ? @"Claude-Second" : [NSString stringWithFormat:@"Claude-Profile-%02ld", (long)n];
+}
 static NSString *ProfilePath(NSInteger n) {
-    NSString *name = n == 1 ? @"Claude" : n == 2 ? @"Claude-Second" : [NSString stringWithFormat:@"Claude-Profile-%02ld", (long)n];
-    return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"] stringByAppendingPathComponent:name];
+    return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"] stringByAppendingPathComponent:ProfileDirectoryName(n)];
 }
 // Claude Code (Code tab) defaults to the shared ~/.claude and ~/.claude.json; give 02-10 their own. 01 keeps the default.
 static NSString *CodeConfigPath(NSInteger n) {
@@ -231,6 +234,89 @@ static NSString *ValidateProfileRoot(NSString *path, NSString *expected) {
     }
     return CheckStorageNode(path,NO,nil,nil);
 }
+// Only inspect the two fixed cache locations for this profile. Never resolve arbitrary link text.
+static NSString *AccountCacheDestination(NSString *profile, NSString *raw) {
+    NSString *support = profile.stringByDeletingLastPathComponent, *library = support.stringByDeletingLastPathComponent;
+    if (![support.lastPathComponent isEqual:@"Application Support"] || ![library.lastPathComponent isEqual:@"Library"]) return nil;
+    NSString *relative = [@"Caches" stringByAppendingPathComponent:profile.lastPathComponent];
+    for (NSString *location in @[relative, [relative stringByAppendingPathComponent:@"Cache"]]) {
+        NSString *absolute = [library stringByAppendingPathComponent:location];
+        if ([raw isEqual:absolute] || [raw isEqual:[@"../../" stringByAppendingString:location]]) return absolute;
+    }
+    return nil;
+}
+// Consumes fd. Anchor every descent so a changing entry cannot redirect the metadata walk.
+static BOOL CheckCacheTree(int fd) {
+    struct stat node;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return NO; }
+    BOOL ok = fstat(fd,&node) == 0 && node.st_uid == getuid() && !(node.st_mode & 0022);
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { ok = errno == 0; break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+        if (fstatat(fd,name,&node,AT_SYMLINK_NOFOLLOW) != 0) { ok = errno == ENOENT; continue; }
+        if (S_ISDIR(node.st_mode)) {
+            int child = openat(fd,name,O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            ok = child >= 0 ? CheckCacheTree(child) : errno == ENOENT;
+        } else {
+            ok = S_ISREG(node.st_mode) && node.st_uid == getuid() && node.st_nlink == 1 && !(node.st_mode & 0022);
+        }
+    }
+    closedir(dir);
+    return ok;
+}
+static NSString *CheckAccountCacheLink(NSString *profile, const struct stat *linkInfo) {
+    NSString *link = [profile stringByAppendingPathComponent:@"Cache"];
+    if (linkInfo->st_uid != getuid()) return L(@"隔离检查失败：Cache 链接不属于当前用户，或在检查期间已变化。");
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *raw = [fm destinationOfSymbolicLinkAtPath:link error:nil];
+    NSString *target = AccountCacheDestination(profile,raw);
+    if (!target) return [NSString stringWithFormat:L(@"隔离检查失败：Cache 未指向本账号的专属缓存目录（~/Library/Caches/%@ 或其 Cache 子目录）。"),profile.lastPathComponent];
+    NSString *cacheRoot = [[profile.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Caches"] stringByAppendingPathComponent:profile.lastPathComponent];
+    struct stat st;
+    for (NSString *dir in @[cacheRoot.stringByDeletingLastPathComponent,cacheRoot]) {
+        if (lstat(dir.fileSystemRepresentation,&st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0022))
+            return L(@"隔离检查失败：Cache 目标目录不存在，或类型、所有者、写入权限不安全。");
+    }
+    int fd = OpenLogDirectory(target,NO);
+    if (fd < 0) return L(@"隔离检查失败：Cache 目标目录不存在，或类型、所有者、写入权限不安全。");
+    struct stat checked;
+    if (fstat(fd,&checked) != 0) { close(fd); return L(@"隔离检查失败：Cache 目标内有不安全或无法检查的存储项。"); }
+    if (!CheckCacheTree(fd)) return L(@"隔离检查失败：Cache 目标内有不安全或无法检查的存储项。");
+    // Another account may point back to this one's cache. Check only its top-level metadata.
+    for (NSInteger n = 1; n <= 10; n++) {
+        NSString *peer = [profile.stringByDeletingLastPathComponent stringByAppendingPathComponent:ProfileDirectoryName(n)];
+        if ([peer isEqual:profile]) continue;
+        if (lstat(peer.fileSystemRepresentation,&st) != 0 && errno == ENOENT) continue;
+        int parent = OpenLogDirectory(peer,NO);
+        BOOL independent = NO;
+        if (parent >= 0) {
+            if (fstatat(parent,"Cache",&st,AT_SYMLINK_NOFOLLOW) != 0) independent = errno == ENOENT;
+            else if (!S_ISLNK(st.st_mode)) independent = YES;
+            else {
+                NSString *other = AccountCacheDestination(peer,[fm destinationOfSymbolicLinkAtPath:[peer stringByAppendingPathComponent:@"Cache"] error:nil]);
+                int separate = other ? OpenLogDirectory(other,NO) : -1;
+                if (separate >= 0) {
+                    independent = fstat(separate,&st) == 0 && (st.st_dev != checked.st_dev || st.st_ino != checked.st_ino);
+                    close(separate);
+                }
+            }
+            close(parent);
+        }
+        if (!independent) return [NSString stringWithFormat:L(@"隔离检查失败：无法确认 Cache 与账号 %02ld 的缓存相互独立。"),(long)n];
+    }
+    fd = OpenLogDirectory(target,NO);
+    BOOL sameTarget = fd >= 0 && fstat(fd,&st) == 0 && st.st_dev == checked.st_dev && st.st_ino == checked.st_ino;
+    if (fd >= 0) close(fd);
+    if (!sameTarget || lstat(link.fileSystemRepresentation,&st) || !S_ISLNK(st.st_mode) ||
+        st.st_dev != linkInfo->st_dev || st.st_ino != linkInfo->st_ino ||
+        ![raw isEqual:[fm destinationOfSymbolicLinkAtPath:link error:nil]])
+        return L(@"隔离检查失败：Cache 链接不属于当前用户，或在检查期间已变化。");
+    return nil;
+}
 static NSString *ValidateProfileAtPath(NSString *path, NSString *expected) {
     NSString *failure = ValidateProfileRoot(path,expected);
     if (failure) return failure;
@@ -238,7 +324,11 @@ static NSString *ValidateProfileAtPath(NSString *path, NSString *expected) {
     for (NSString *relative in @[@"Cookies",@"Cookies-journal",@"Network",@"Local Storage",@"Session Storage",@"IndexedDB",@"Partitions",@"Local State",@"Preferences",@"config.json",@"Cache",@"Code Cache",@"Service Worker",@"ClaudeCodeConfig"]) {
         NSString *item = [path stringByAppendingPathComponent:relative];
         BOOL config = [relative isEqual:@"ClaudeCodeConfig"];
-        failure = CheckStorageNode(item,YES,config ? item : nil,config ? FileHistoryLinkCounts(item) : nil);
+        struct stat node;
+        if ([relative isEqual:@"Cache"] && lstat(item.fileSystemRepresentation,&node) == 0 && S_ISLNK(node.st_mode))
+            failure = CheckAccountCacheLink(path,&node);
+        else
+            failure = CheckStorageNode(item,YES,config ? item : nil,config ? FileHistoryLinkCounts(item) : nil);
         if (failure) return [failure stringByReplacingOccurrencesOfString:[path stringByAppendingString:@"/"] withString:@""];
     }
     return nil;
@@ -4486,6 +4576,57 @@ static int SelfTest(void) {
         NSString *link = [root stringByAppendingPathComponent:@"alias"];
         NSCAssert([fm createSymbolicLinkAtPath:link withDestinationPath:a error:nil],@"root link fixture");
         NSCAssert(ValidateProfileAtPath(link,link),@"root symlink rejected");
+        // Reproduce account 04’s top-level Cache link without touching a real user profile.
+        NSString *library = [root stringByAppendingPathComponent:@"Library"];
+        NSString *four = [library stringByAppendingPathComponent:@"Application Support/Claude-Profile-04"];
+        NSString *three = [library stringByAppendingPathComponent:@"Application Support/Claude-Profile-03"];
+        NSString *cache = [four stringByAppendingPathComponent:@"Cache"];
+        NSString *peerCache = [three stringByAppendingPathComponent:@"Cache"];
+        NSString *own = [library stringByAppendingPathComponent:@"Caches/Claude-Profile-04"];
+        NSString *http = [own stringByAppendingPathComponent:@"Cache"];
+        NSString *other = [library stringByAppendingPathComponent:@"Caches/Claude-Profile-03"];
+        NSDictionary *privateMode = @{NSFilePosixPermissions:@0700};
+        for (NSString *dir in @[cache,three,http,other])
+            NSCAssert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:privateMode error:nil],@"cache fixture");
+        NSCAssert(!ValidateProfileAtPath(four,four) && rmdir(cache.fileSystemRepresentation) == 0,@"ordinary cache passes");
+        void (^cacheCase)(NSString *,BOOL) = ^(NSString *destination,BOOL pass) {
+            NSCAssert(symlink(destination.fileSystemRepresentation,cache.fileSystemRepresentation) == 0,@"create fixture Cache link");
+            NSString *result = ValidateProfileAtPath(four,four);
+            NSCAssert(pass ? !result : [result containsString:@"Cache"],@"Cache %@: %@",destination,result);
+            NSCAssert(unlink(cache.fileSystemRepresentation) == 0,@"remove fixture Cache link");
+        };
+        cacheCase(http,YES); cacheCase(own,YES); cacheCase(@"../../Caches/Claude-Profile-04/Cache",YES);
+        NSCAssert(mkdir(peerCache.fileSystemRepresentation,0700) == 0,@"existing cache in peer profile");
+        cacheCase(peerCache,NO); cacheCase(other,NO); cacheCase(library,NO); cacheCase(@"../Claude-Profile-03/Cache",NO);
+        NSCAssert(rmdir(peerCache.fileSystemRepresentation) == 0,@"remove peer fixture directory");
+        cacheCase([http stringByAppendingPathComponent:@".."],NO);
+        NSCAssert(symlink(other.fileSystemRepresentation,peerCache.fileSystemRepresentation) == 0,@"independent peer");
+        cacheCase(http,YES);
+        NSCAssert(unlink(peerCache.fileSystemRepresentation) == 0 && symlink(http.fileSystemRepresentation,peerCache.fileSystemRepresentation) == 0,@"peer sharing our cache");
+        cacheCase(http,NO);
+        NSCAssert(unlink(peerCache.fileSystemRepresentation) == 0,@"remove peer link");
+        NSString *prefs = [four stringByAppendingPathComponent:@"ClaudeCodeConfig"];
+        NSCAssert(symlink(other.fileSystemRepresentation,prefs.fileSystemRepresentation) == 0 && symlink(http.fileSystemRepresentation,cache.fileSystemRepresentation) == 0,@"independent cache with unrelated unsafe storage");
+        NSCAssert([ValidateProfileAtPath(four,four) containsString:@"ClaudeCodeConfig"],@"cache exception must not skip later storage checks");
+        NSCAssert(unlink(cache.fileSystemRepresentation) == 0 && unlink(prefs.fileSystemRepresentation) == 0,@"remove fixture entries");
+        NSString *entry = [http stringByAppendingPathComponent:@"entry"];
+        NSCAssert(symlink(other.fileSystemRepresentation,entry.fileSystemRepresentation) == 0,@"symlink inside cache");
+        cacheCase(http,NO);
+        NSCAssert(unlink(entry.fileSystemRepresentation) == 0 && [fm createFileAtPath:entry contents:NSData.data attributes:nil],@"ordinary cache file");
+        cacheCase(http,YES);
+        NSString *alias = [three stringByAppendingPathComponent:@"other-file"];
+        NSCAssert(linkat(AT_FDCWD,entry.fileSystemRepresentation,AT_FDCWD,alias.fileSystemRepresentation,0) == 0,@"hardlinked cache file");
+        cacheCase(http,NO);
+        NSCAssert(unlink(alias.fileSystemRepresentation) == 0 && unlink(entry.fileSystemRepresentation) == 0,@"remove generated files");
+        NSCAssert(chmod(http.fileSystemRepresentation,0777) == 0,@"writable cache fixture");
+        cacheCase(http,NO);
+        NSCAssert(chmod(http.fileSystemRepresentation,0700) == 0 && rmdir(http.fileSystemRepresentation) == 0,@"remove destination");
+        cacheCase(http,NO);
+        NSCAssert(symlink(other.fileSystemRepresentation,http.fileSystemRepresentation) == 0,@"chained cache link");
+        cacheCase(http,NO);
+        NSCAssert(unlink(http.fileSystemRepresentation) == 0 && rmdir(own.fileSystemRepresentation) == 0 && symlink(other.fileSystemRepresentation,own.fileSystemRepresentation) == 0,@"redirected cache namespace");
+        cacheCase(own,NO);
+        puts("PASS: account 04 Cache validation, private and shared targets, dangling links and unsafe contents");
         NSString *store = [a stringByAppendingPathComponent:@"Local Storage"];
         NSCAssert([fm createSymbolicLinkAtPath:store withDestinationPath:b error:nil],@"store link fixture");
         NSCAssert(ValidateProfileAtPath(a,a),@"nested storage symlink rejected");

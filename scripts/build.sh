@@ -32,8 +32,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Claude Master</string>
 <key>CFBundleDisplayName</key><string>Claude Master</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>40</string>
-<key>CFBundleShortVersionString</key><string>1.8.9</string>
+<key>CFBundleVersion</key><string>41</string>
+<key>CFBundleShortVersionString</key><string>1.9.0</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>

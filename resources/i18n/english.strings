@@ -39,6 +39,11 @@
 "退出 Claude Master" = "Quit Claude Master";
 "欢迎使用 Claude Master" = "Welcome to Claude Master";
 "无法检查存储路径：%@" = "Cannot check storage path: %@";
+"隔离检查失败：Cache 未指向本账号的专属缓存目录（~/Library/Caches/%@ 或其 Cache 子目录）。" = "Isolation check failed: Cache does not point to this account’s cache directory (~/Library/Caches/%@ or its Cache subdirectory).";
+"隔离检查失败：Cache 目标目录不存在，或类型、所有者、写入权限不安全。" = "Isolation check failed: the Cache destination is missing or has an unsafe type, owner, or permissions.";
+"隔离检查失败：Cache 目标内有不安全或无法检查的存储项。" = "Isolation check failed: the Cache destination contains an unsafe or unreadable entry.";
+"隔离检查失败：无法确认 Cache 与账号 %02ld 的缓存相互独立。" = "Isolation check failed: cannot verify that Cache is separate from account %02ld’s cache.";
+"隔离检查失败：Cache 链接不属于当前用户，或在检查期间已变化。" = "Isolation check failed: the Cache link has a different owner or changed during verification.";
 "隔离检查失败：路径是符号链接：%@" = "Isolation check failed: path is a symbolic link: %@";
 "隔离检查失败：存储类型异常：%@" = "Isolation check failed: unexpected storage type: %@";
 "隔离检查失败：目录或文件不属于当前用户：%@" = "Isolation check failed: directory or file not owned by the current user: %@";
