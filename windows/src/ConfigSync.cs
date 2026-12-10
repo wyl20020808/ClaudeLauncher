@@ -9,10 +9,10 @@ namespace ClaudeLauncher {
     internal sealed class SyncItem { public string Relative, Source, Target, State; public bool Selected; }
     internal static class ConfigSync {
         static readonly string[] Categories = { "skills", "agents", "commands", "output-styles" };
-        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] [return: MarshalAs(UnmanagedType.U1)] static extern bool CreateSymbolicLink(string link,string target,uint flags);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] [return: MarshalAs(UnmanagedType.U1)] internal static extern bool CreateSymbolicLink(string link,string target,uint flags);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
         [DllImport("kernel32.dll",SetLastError=true)] static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle handle,uint code,IntPtr input,int inputSize,byte[] output,int outputSize,out int returned,IntPtr overlapped);
-        internal static string LinkTarget(string path) {
+        internal static string LinkTarget(string path, bool siblingFile = false) {
             using(var handle=CreateFile(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
                 byte[] data=new byte[16384]; int returned;
                 if(handle.IsInvalid||!DeviceIoControl(handle,0x900A8,IntPtr.Zero,0,data,data.Length,out returned,IntPtr.Zero)||returned<16) throw new IOException("仅支持符号链接或目录联接。");
@@ -23,7 +23,16 @@ namespace ClaudeLauncher {
                 int offset=BitConverter.ToUInt16(data,8),length=BitConverter.ToUInt16(data,10);
                 if(start+offset+length>returned) throw new IOException("链接格式无效。");
                 string target=System.Text.Encoding.Unicode.GetString(data,start+offset,length);
-                if(target.StartsWith(@"\??\")) target=target.Substring(4);
+                bool absolute = target.StartsWith(@"\??\",StringComparison.Ordinal);
+                if(absolute) target=target.Substring(4);
+                if(siblingFile) {
+                    if(tag!=0xA000000C) throw new IOException("调试日志索引不是文件符号链接。");
+                    string leaf=Path.GetFileName(target);
+                    uint flags=BitConverter.ToUInt32(data,16);
+                    if (!(flags==1 && !absolute && target==leaf) &&
+                        !(flags==0 && absolute && target==Path.Combine(Path.GetDirectoryName(path),leaf)))
+                        throw new IOException("调试日志索引指向同目录以外的位置。");
+                }
                 // 联接只接受盘符绝对路径，排除卷挂载点（Volume{GUID}）。
                 if(tag==0xA0000003&&!System.Text.RegularExpressions.Regex.IsMatch(target,@"^[A-Za-z]:\\")) throw new IOException("目录联接不是盘符路径。");
                 target=Path.GetFullPath(Path.IsPathRooted(target)?target:Path.Combine(Path.GetDirectoryName(path),target));

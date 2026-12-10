@@ -20,8 +20,7 @@ static int Next(PrefixReader *r) {
 static int Nonspace(PrefixReader *r) {
     int c; do { c = Next(r); } while (c == ' ' || c == '\n' || c == '\r' || c == '\t'); return c;
 }
-static NSString *JSONString(PrefixReader *r, NSUInteger limit) {
-    if (Nonspace(r) != '"') return nil;
+static NSString *StringAfterQuote(PrefixReader *r, NSUInteger limit) {
     NSMutableData *data = [NSMutableData dataWithBytes:"\"" length:1]; BOOL escaped = NO;
     for (NSUInteger i = 0; i < limit; i++) {
         int value = Next(r); if (value < 0) return nil;
@@ -35,14 +34,30 @@ static NSString *JSONString(PrefixReader *r, NSUInteger limit) {
     }
     return nil;
 }
+static NSString *JSONString(PrefixReader *r, NSUInteger limit) {
+    return Nonspace(r) == '"' ? StringAfterQuote(r,limit) : nil;
+}
+// Desktop 18 adds recordKind before the same identifying fields. Only lookup needs to distinguish other kinds.
+static NSString *ReadRecordSession(PrefixReader *r, BOOL *knownKind) {
+    if (Nonspace(r) != '{') return nil;
+    NSString *key = JSONString(r,64);
+    if ([key isEqual:@"recordKind"]) {
+        if (Nonspace(r) != ':') return nil;
+        NSString *kind = JSONString(r,64);
+        if (!kind || (!knownKind && ![kind isEqual:@"ccd"]) || Nonspace(r) != ',') return nil;
+        if (knownKind) *knownKind = [kind isEqual:@"ccd"];
+        key = JSONString(r,64);
+    } else if (knownKind) *knownKind = YES;
+    if (![key isEqual:@"sessionId"] || Nonspace(r) != ':') return nil;
+    return JSONString(r,64);
+}
 static BOOL UUIDString(NSString *text) { return text.length == 36 && [[NSUUID alloc] initWithUUIDString:text] != nil; }
 static BOOL SessionName(NSString *text) {
     return text.length == 42 && [text hasPrefix:@"local_"] && UUIDString([text substringFromIndex:6]);
 }
 static NSString *ReadPathPrefix(int fd, NSString *session) {
     PrefixReader r = {fd,0,NO};
-    if (Nonspace(&r) != '{' || ![JSONString(&r,64) isEqual:@"sessionId"] || Nonspace(&r) != ':') return nil;
-    if (![JSONString(&r,64) isEqual:session] || Nonspace(&r) != ',') return nil;
+    if (![ReadRecordSession(&r,NULL) isEqual:session] || Nonspace(&r) != ',') return nil;
     NSString *key = JSONString(&r,64);
     if ([key isEqual:@"cliSessionId"]) {
         if (Nonspace(&r) != ':' || !UUIDString(JSONString(&r,64)) || Nonspace(&r) != ',') return nil;
@@ -282,9 +297,9 @@ static BOOL RecordFormatKnown(int records) {
         if (![name hasPrefix:@"local_"] || ![name hasSuffix:@".json"]) continue;
         if (++entries > 5000) { any = YES; break; }
         int file = openat(records,entry->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC); struct stat info;
-        if (file < 0 || fstat(file,&info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != getuid() || info.st_nlink != 1) { if (file >= 0) close(file); any = YES; continue; } // Unreadable counts as unknown, not as absent.
+        if (file < 0 || fstat(file,&info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != getuid() || info.st_nlink != 1 || (info.st_mode & 0022) || info.st_size > 8*1024*1024) { if (file >= 0) close(file); any = YES; continue; } // Unreadable counts as unknown, not as absent.
         PrefixReader r = {file,0,NO};
-        known = Nonspace(&r) == '{' && [JSONString(&r,64) isEqual:@"sessionId"] && Nonspace(&r) == ':' && JSONString(&r,64) && Nonspace(&r) == ',' &&
+        known = ReadRecordSession(&r,NULL) && Nonspace(&r) == ',' &&
             [JSONString(&r,64) isEqual:@"cliSessionId"] && Nonspace(&r) == ':' && JSONString(&r,64) && Nonspace(&r) == ',' &&
             [JSONString(&r,64) isEqual:@"cwd"] && Nonspace(&r) == ':' && JSONString(&r,4096) && Nonspace(&r) == ',' &&
             [JSONString(&r,64) isEqual:@"originCwd"] && Nonspace(&r) == ':';
@@ -343,33 +358,49 @@ NSString *PublishSyncedSession(NSString *profile, NSString *organization, NSStri
 static NSString *RecordForSession(int records, NSString *session, NSMutableDictionary * __strong *value, BOOL *unsafe) {
     int copy = dup(records); DIR *stream = copy >= 0 ? fdopendir(copy) : NULL; NSString *found = nil;
     if (!stream) { if (copy >= 0) close(copy); *unsafe = YES; return nil; }
-    for (struct dirent *entry; !found && !*unsafe && (entry = readdir(stream)); ) {
+    rewinddir(stream);
+    while (!*unsafe) {
+        errno = 0;
+        struct dirent *entry = readdir(stream);
+        if (!entry) { if (errno) *unsafe = YES; break; }
         NSString *name = [NSString stringWithUTF8String:entry->d_name];
         if (![name hasPrefix:@"local_"] || ![name hasSuffix:@".json"]) continue;
         int file = openat(records,entry->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC); struct stat info;
-        if (file < 0 || fstat(file,&info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != getuid() || info.st_nlink != 1 || info.st_size > 8*1024*1024) {
+        if (file < 0 || fstat(file,&info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != getuid() || info.st_nlink != 1 || (info.st_mode & 0022) || info.st_size > 8*1024*1024) {
             *unsafe = YES;
             if (file >= 0) close(file);
             continue;
         }
         PrefixReader r = {file,0,NO};
-        BOOL match = Nonspace(&r) == '{' && [JSONString(&r,64) isEqual:@"sessionId"] && Nonspace(&r) == ':' && JSONString(&r,64) && Nonspace(&r) == ',' &&
-            [JSONString(&r,64) isEqual:@"cliSessionId"] && Nonspace(&r) == ':' && [JSONString(&r,64) isEqual:session];
-        if (match && lseek(file,0,SEEK_SET) == 0) {
+        BOOL knownKind = NO;
+        NSString *key = ReadRecordSession(&r,&knownKind) && Nonspace(&r) == ',' ? JSONString(&r,64) : nil;
+        NSString *cli = nil;
+        if (key && Nonspace(&r) == ':') {
+            if ([key isEqual:@"cliSessionId"]) {
+                int first = Nonspace(&r);
+                if (first == '"') cli = StringAfterQuote(&r,64);
+                else if (knownKind && first == 'n' && Next(&r) == 'u' && Next(&r) == 'l' && Next(&r) == 'l') cli = @"";
+                int delimiter = Nonspace(&r);
+                if (delimiter != ',' && delimiter != '}') cli = nil;
+            } else if (knownKind && [key isEqual:@"cwd"]) cli = @""; // A Code record without a CLI session yet.
+        }
+        if (!cli) *unsafe = YES;
+        else if ([cli caseInsensitiveCompare:session] == NSOrderedSame) {
+            if (!knownKind || found || lseek(file,0,SEEK_SET) < 0) { close(file); *unsafe = YES; break; }
             NSData *data = [[[NSFileHandle alloc] initWithFileDescriptor:file closeOnDealloc:NO] readDataToEndOfFile];
             NSMutableDictionary *row = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
-            if ([row isKindOfClass:NSDictionary.class]) { found = name; *value = row; }
+            if ([row isKindOfClass:NSDictionary.class] && [row[@"cliSessionId"] isEqual:cli] && (!row[@"recordKind"] || [row[@"recordKind"] isEqual:@"ccd"])) { found = name; *value = row; }
             else *unsafe = YES;
         }
         close(file);
     }
     closedir(stream);
-    return found;
+    return *unsafe ? nil : found;
 }
 // The directory scan reads a fixed prefix, so the known fields stay first.
 static NSData *RecordData(NSDictionary *record) {
     NSMutableArray *keys = [NSMutableArray array];
-    for (NSString *key in @[@"sessionId",@"cliSessionId",@"cwd",@"originCwd",@"title",@"createdAt",@"lastActivityAt",@"isArchived"]) if (record[key]) [keys addObject:key];
+    for (NSString *key in @[@"recordKind",@"sessionId",@"cliSessionId",@"cwd",@"originCwd",@"title",@"createdAt",@"lastActivityAt",@"isArchived"]) if (record[key]) [keys addObject:key];
     NSMutableArray *rest = record.allKeys.mutableCopy; [rest removeObjectsInArray:keys];
     [keys addObjectsFromArray:[rest sortedArrayUsingSelector:@selector(compare:)]];
     NSMutableArray *fields = [NSMutableArray array];
@@ -400,7 +431,7 @@ NSString *ReplaceSyncedSession(NSString *profile, NSString *organization, NSStri
     if (!failure) {
         NSMutableDictionary *existing = nil, *fresh = [NSJSONSerialization JSONObjectWithData:record options:0 error:nil]; BOOL unsafe = NO;
         recordName = RecordForSession(records,session,&existing,&unsafe);
-        if (unsafe) failure = L(@"目标账号的记录目录里有无法安全读取的文件，未替换。");
+        if (unsafe) failure = L(@"无法安全确认目标会话对应的记录，未替换。");
         // That name holding another session's record is not ours to overwrite.
         else if (!recordName && fstatat(records,freshName.fileSystemRepresentation,&now,AT_SYMLINK_NOFOLLOW) == 0) failure = L(@"目标账号里已有同名记录，但不属于这条会话，未替换。");
         else if (recordName) { existing[@"title"] = fresh[@"title"]; existing[@"lastActivityAt"] = fresh[@"lastActivityAt"]; }
@@ -495,7 +526,7 @@ static NSDictionary *RecordFields(int directory, const char *name, BOOL *unreada
     close(file);
     if (count != data.length) { *unreadable = YES; return nil; }
     NSDictionary *row = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![row isKindOfClass:NSDictionary.class]) return nil;
+    if (![row isKindOfClass:NSDictionary.class] || (row[@"recordKind"] && ![row[@"recordKind"] isEqual:@"ccd"])) return nil;
     NSString *cli = row[@"cliSessionId"], *cwd = row[@"cwd"], *local = row[@"sessionId"];
     if (![cwd isKindOfClass:NSString.class] || !cwd.isAbsolutePath) return nil;
     if (!cli || cli == (id)NSNull.null) return @{@"cwd":cwd}; // A session that never started has no transcript yet.
@@ -562,6 +593,7 @@ void TestProjectImport(void) {
         NSString *directory = [profiles[i] stringByAppendingPathComponent:[NSString stringWithFormat:@"claude-code-sessions/%@/%@",NSUUID.UUID.UUIDString,NSUUID.UUID.UUIDString]];
         mkdir(directory); NSString *file = [directory stringByAppendingPathComponent:[session stringByAppendingString:@".json"]];
         NSString *header = prefix(project);
+        if (i == 1) header = [@"{\"recordKind\":\"ccd\"," stringByAppendingString:[header substringFromIndex:1]];
         NSString *body = [header stringByAppendingString:@"\"prompt\":\"SYNTHETIC MUST NOT BE READ\",\"isArchived\":true}"];
         NSCAssert([body writeToFile:file atomically:NO encoding:NSUTF8StringEncoding error:nil],@"write fixture");
         [sources addObject:file];

@@ -729,6 +729,13 @@ void TestSessionSync(void) {
         NSCAssert(!SessionRecordFormatKnown(formats),@"only unknown records is incompatible");
         [@"{\"sessionId\":\"local_x\",\"cliSessionId\":\"x\",\"cwd\":\"/a \\\"b\\\"\",\"originCwd\":\"/a\",\"title\":\"t\"}" writeToFile:[formats stringByAppendingPathComponent:@"local_b.json"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
         NSCAssert(SessionRecordFormatKnown(formats),@"one known record is enough");
+        NSString *seed = [formats stringByAppendingPathComponent:@"local_b.json"];
+        NSString *oldHeader = [NSString stringWithContentsOfFile:seed encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *kind in @[@"cowork",@"ccd"]) {
+            NSString *typed = [NSString stringWithFormat:@"{\"recordKind\":\"%@\",%@",kind,[oldHeader substringFromIndex:1]];
+            NSCAssert([typed writeToFile:seed atomically:NO encoding:NSUTF8StringEncoding error:nil] &&
+                      SessionRecordFormatKnown(formats) == [kind isEqual:@"ccd"],@"recognize only the supported Code record kind");
+        }
         NSString *linkedFormats = [root stringByAppendingPathComponent:@"linked-formats"];
         NSCAssert([fm createDirectoryAtPath:linkedFormats withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil] && symlink([formats stringByAppendingPathComponent:@"local_b.json"].fileSystemRepresentation,[linkedFormats stringByAppendingPathComponent:@"local_b.json"].fileSystemRepresentation) == 0 && !SessionRecordFormatKnown(linkedFormats),@"an unreadable record counts as unknown, not absent");
         NSString *outside = [home stringByAppendingPathComponent:@"Secret/plan.txt"], *inside = [project stringByAppendingPathComponent:@"src/a.m"];
@@ -873,6 +880,23 @@ void TestSessionSync(void) {
         NSString *recordText = [NSString stringWithContentsOfFile:officialRecord encoding:NSUTF8StringEncoding error:nil];
         NSDictionary *merged = [NSJSONSerialization JSONObjectWithData:[recordText dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
         NSCAssert([merged[@"model"] isEqual:@"TARGETMODEL"] && [merged[@"sessionId"] isEqual:@"local_other"] && [merged[@"title"] isEqual:refreshed[@"title"]] && merged[@"lastActivityAt"] && [recordText hasPrefix:@"{\"sessionId\":"],@"target record keeps its fields, known ones first");
+        NSString *typedTarget = [@"{\"recordKind\":\"ccd\"," stringByAppendingString:[[recordText substringFromIndex:1] stringByReplacingOccurrencesOfString:keep withString:keep.uppercaseString]];
+        for (NSString *invalid in @[[typedTarget stringByReplacingOccurrencesOfString:@"\"ccd\"" withString:@"\"other\""], @"{\"recordKind\":null}"]) {
+            [invalid writeToFile:officialRecord atomically:NO encoding:NSUTF8StringEncoding error:nil];
+            NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,safe) &&
+                      ![fm fileExistsAtPath:foreign] && !SyncedSidebarId(profile,nil,keep),@"unknown record cannot cause a second record");
+        }
+        [typedTarget writeToFile:officialRecord atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        [recordText writeToFile:foreign atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        NSCAssert(ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,safe) &&
+                  !SyncedSidebarId(profile,nil,keep),@"duplicate IDs are ambiguous in either directory order");
+        [fm removeItemAtPath:foreign error:nil];
+        [fm removeItemAtPath:[bin stringByAppendingPathComponent:keepFile.lastPathComponent] error:nil];
+        NSCAssert(!ReplaceSyncedSession(profile,nil,config,configSlug,keep,refreshed[@"jsonl"],refreshed[@"record"],later,nil,toBin,safe) &&
+                  [SyncedSidebarId(profile,nil,keep) isEqual:@"local_other"] && ![fm fileExistsAtPath:foreign],@"replace the typed record in place");
+        NSString *updated = [NSString stringWithContentsOfFile:officialRecord encoding:NSUTF8StringEncoding error:nil];
+        NSCAssert([updated hasPrefix:@"{\"recordKind\":\"ccd\",\"sessionId\":"] && [updated containsString:keep.uppercaseString] &&
+                  [updated containsString:@"TARGETMODEL"],@"preserve kind, ID spelling and target fields");
         long long exact = 1800000000LL*1000000000LL+123456789LL;
         SetSyncedSessionDate(config,configSlug,keep,exact);
         NSPredicate *dated = [NSPredicate predicateWithFormat:@"id == %@ AND stamp == %lld",keep,exact];
@@ -974,7 +998,8 @@ void TestSessionSync(void) {
         NSString *(^raw)(NSString *) = ^NSString *(NSString *json) { NSString *file = [srcRecords stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",NSUUID.UUID.UUIDString]]; [json writeToFile:file atomically:NO encoding:NSUTF8StringEncoding error:nil]; return file; };
         NSString *stringArchived = NSUUID.UUID.UUIDString.lowercaseString;
         NSMutableArray *oddFiles = [NSMutableArray array];
-        [oddFiles addObject:raw([NSString stringWithFormat:@"{\"cliSessionId\":\"%@\",\"cwd\":\"%@\",\"isArchived\":\"true\"}",stringArchived,outer])]; // not literally true: active
+        [oddFiles addObject:raw([NSString stringWithFormat:@"{\"recordKind\":\"ccd\",\"cliSessionId\":\"%@\",\"cwd\":\"%@\",\"isArchived\":\"true\"}",stringArchived,outer])]; // not literally true: active
+        [oddFiles addObject:raw([NSString stringWithFormat:@"{\"recordKind\":\"other\",\"cliSessionId\":\"%@\",\"cwd\":\"%@\"}",NSUUID.UUID.UUIDString,outer])];
         [oddFiles addObject:raw(@"[1,2]")];
         [oddFiles addObject:raw(@"{\"cliSessionId\":42,\"cwd\":\"/x\"}")];
         [oddFiles addObject:raw(@"{\"cliSessionId\":\"not-a-uuid\",\"cwd\":\"/x\"}")];
@@ -983,7 +1008,7 @@ void TestSessionSync(void) {
         NSString *writable = raw([NSString stringWithFormat:@"{\"cliSessionId\":\"%@\",\"cwd\":\"%@\"}",NSUUID.UUID.UUIDString,outer]); chmod(writable.fileSystemRepresentation,0666); [oddFiles addObject:writable];
         NSString *linkedRecord2 = [srcRecords stringByAppendingPathComponent:@"local_symlink.json"]; symlink(writable.fileSystemRepresentation,linkedRecord2.fileSystemRepresentation); [oddFiles addObject:linkedRecord2];
         scan = [SessionSyncScan new]; sync = SessionSyncRows(srcConfig,srcProfile,projects,scan);
-        NSCAssert(scan.records == 14 && scan.invalid == 4 && scan.unstarted == 2 && scan.unreadable == 2 && scan.active[stringArchived] && sync.count == 3,@"odd records: records %lu invalid %lu unstarted %lu unreadable %lu",(unsigned long)scan.records,(unsigned long)scan.invalid,(unsigned long)scan.unstarted,(unsigned long)scan.unreadable);
+        NSCAssert(scan.records == 15 && scan.invalid == 5 && scan.unstarted == 2 && scan.unreadable == 2 && scan.active[stringArchived] && sync.count == 3,@"odd records: records %lu invalid %lu unstarted %lu unreadable %lu",(unsigned long)scan.records,(unsigned long)scan.invalid,(unsigned long)scan.unstarted,(unsigned long)scan.unreadable);
         for (NSString *file in oddFiles) [fm removeItemAtPath:file error:nil];
         // No projects folder: nothing listed, and the scan says so.
         scan = [SessionSyncScan new];

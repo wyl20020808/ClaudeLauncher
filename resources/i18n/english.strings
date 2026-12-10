@@ -480,6 +480,8 @@
 "正在启动…" = "Starting…";
 "运行中 · 多个实例，请检查" = "Running · multiple instances, please check";
 "未运行 · 操作失败" = "Stopped · action failed";
+"已取消打开" = "Open cancelled";
+"账号 %02ld：已取消打开。" = "Account %02ld: open cancelled.";
 "主进程 PID：%@" = "Main process PID: %@";
 "检查中" = "Checking";
 "启动中" = "Starting";

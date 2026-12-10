@@ -1,5 +1,20 @@
 # 项目状态
 
+## 2026-12-10 · macOS 1.8.9（build 40）、Windows 2.0.1 兼容修复
+
+本机 Claude Desktop 18.35363.2 随附的 Claude Code 2.1.330 会创建 `debug/latest` 日志索引。用同一个临时账号目录验证，macOS 1.8.8 把这个索引报为隔离失败，1.8.9 能识别其指向同目录会话日志的合法形式。Windows 也已对齐。跨目录、断链、二次链接等仍会触发提示。客户截图截断了路径，无法据此判定 01、03、04 三个账号具体命中了哪一项。新日志在 macOS 显示账号内相对路径，取消打开后卡片保留原因。macOS 的项目识别和会话同步也已支持新版 `recordKind: "ccd"`。
+
+macOS 从 DMG 挂载运行，Apple Silicon 和 Intel 两种架构的自检、14 个离屏界面均通过。DMG、应用签名及磁盘映像校验通过。本机已用同一固定证书的 1.8.9 更新「应用程序」里的 1.8.7，备份在 `build/compat-1.8.9/安装前备份`。实装版自检通过。未使用真实账号测试冷启动。
+
+Windows 在原生 NTFS 上核对了相对、绝对、跨目录和断开的文件链接。账号操作及设置同步 184 项、会话同步 497 项、安装成功／回滚／拒绝篡改 3 个场景通过。交付的安装包在临时 Windows 主机上静默安装，主程序和采集器与打包输入逐字节校验一致，实装版通过 343 项自检。[安装包验证记录](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48501217511) · [会话与账号验证记录](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48501671650)
+
+Windows 启动器界面回归通过 500 项断言。完整界面套件在托管机上未全部通过：2.0.0 和 2.0.1 都曾停在网络采集器权限断言，一次重复运行还遇到 Windows 回收站无法清理临时夹具。以上测试只使用合成数据。[界面测试与基线记录](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48502075364)
+
+| 安装包 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `ClaudeLauncher-1.8.9.dmg` | 13,379,812 | `1874259293e3e39e2b7fd1b4413f51dedeb7e97b6db78ea02095aba31df1c59e` |
+| `ClaudeLauncherSetup-2.0.1.exe` | 9,629,781 | `48bdcf525b24b7a45c294335967621be224111e7f9543f5769d947723fdb89e4` |
+
 ## Windows 2.0.0（2026-12-09，已发布）
 
 [正式发布页](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/windows-v2.0.0) 已设为 Latest，标签指向 `9e5c545`。本版修复 Windows 启动状态误报，支持新版 Code 会话记录和异名记录安全替换。macOS 沿用 1.8.8 的原 DMG 和签名清单。

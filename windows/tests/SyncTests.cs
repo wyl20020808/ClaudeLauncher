@@ -21,6 +21,7 @@ internal static class SyncTests {
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"risk-settings.json"));
         ui.ScanProvider=()=>Task.FromResult(new List<Instance>());
+        typeof(LauncherUI).GetField("healthy",flags).SetValue(ui,true);
         typeof(LauncherUI).GetField("executable",flags).SetValue(ui,Assembly.GetExecutingAssembly().Location);
         var open=typeof(LauncherUI).GetMethod("CheckAndOpen",flags);
         var errors=(Dictionary<int,string>)typeof(LauncherUI).GetField("errors",flags).GetValue(ui);
@@ -38,6 +39,9 @@ internal static class SyncTests {
         Check(risks.Count==1&&risks[0][1]=="取消"&&risks[0][2]=="仍然继续"&&riskCancel==0&&riskDefault==0,"risk warning defaults to cancel");
         Check(risks[0][0].Contains("fixture")&&risks[0][0].Contains("启动器不会修改这些文件"),"risk warning lists reason and impact");
         Check(launches.Count==0&&errors.ContainsKey(9),"cancel does not launch and keeps the error");
+        var cards=(System.Collections.IDictionary)typeof(LauncherUI).GetField("cards",flags).GetValue(ui);
+        var status=(System.Windows.Controls.TextBlock)cards[9].GetType().GetField("Status").GetValue(cards[9]);
+        Check(status.Text=="已取消打开" && (string)status.ToolTip==failure.Message,"cancelled open keeps the storage reason on the card");
         riskAnswer=1;validations=0;risks.Clear();
         Pump((Task)open.Invoke(ui,new object[]{9,0,true,null,null}));
         Check(risks.Count==1&&validations==2,"accepted risk is not asked again after the network prompt");

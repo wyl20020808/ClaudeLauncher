@@ -79,10 +79,10 @@ namespace ClaudeLauncher {
         static SafeFileHandle OpenMetadata(string path) {
             return CreateFile(Extended(path), 0x20080, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero); // READ_CONTROL | FILE_READ_ATTRIBUTES，全共享、不跟随链接。
         }
-        static FileInfoByHandle Metadata(SafeFileHandle handle, string path, bool directory, bool systemAncestor = false) {
+        static FileInfoByHandle Metadata(SafeFileHandle handle, string path, bool directory, bool systemAncestor = false, bool reparse = false) {
             FileInfoByHandle info;
             if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info)) throw new IOException("无法读取存储项元数据：" + Display(path));
-            if ((info.Attributes & (0x400 | 0x40)) != 0 || ((info.Attributes & 0x10) != 0) != directory) throw new IOException("存储路径含链接、重定向或类型异常：" + Display(path));
+            if (((info.Attributes & 0x400) != 0) != reparse || (info.Attributes & 0x40) != 0 || ((info.Attributes & 0x10) != 0) != directory) throw new IOException("存储路径含链接、重定向或类型异常：" + Display(path));
             IntPtr owner, group, dacl, sacl, descriptor;
             uint error = GetSecurityInfo(handle, 1, 1, out owner, out group, out dacl, out sacl, out descriptor);
             try {
@@ -209,7 +209,7 @@ namespace ClaudeLauncher {
                 if (attributes == null) continue;
                 if ((attributes.Value & FileAttributes.ReparsePoint) != 0) {
                     bool shared;
-                    try { shared = ConfigSync.SharedLinkAllowed(root, shown); }
+                    try { shared = DebugLogLinkAllowed(shown,folder) || ConfigSync.SharedLinkAllowed(root, shown); }
                     catch (IOException error) { throw new IOException(error.Message.TrimEnd('。') + "：" + shown, error); }
                     if (shared) continue;
                     throw new IOException("存储项含链接或重定向，已停止：" + shown);
@@ -228,6 +228,17 @@ namespace ClaudeLauncher {
                 catch (DirectoryNotFoundException) { }
                 catch (UnauthorizedAccessException) { throw new IOException("无法读取存储目录，已停止：" + shown); }
             }
+        }
+        static bool DebugLogLinkAllowed(string path, string folder) {
+            string debug = Path.Combine(folder, @"ClaudeCodeConfig\debug");
+            if (!String.Equals(path, Path.Combine(debug,"latest"), StringComparison.Ordinal)) return false;
+            string target = ConfigSync.LinkTarget(path, true);
+            Guid session;
+            if (Path.GetFileName(target).Length != 40 || Path.GetExtension(target) != ".txt" || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(target),"D",out session) ||
+                !String.Equals(Path.GetDirectoryName(target),debug,StringComparison.Ordinal)) return false;
+            CheckParents(path,folder);
+            using (var link = OpenMetadata(path)) Metadata(link,path,false,reparse:true);
+            using (var file = OpenMetadata(target)) return Metadata(file,target,false).Links == 1;
         }
     }
 
@@ -374,6 +385,26 @@ namespace ClaudeLauncher {
                 Rejects(() => Storage.Validate(2, roaming, local), "深层 Code 存储链接必须拒绝");
                 Directory.Delete(code);
                 Storage.Validate(2, roaming, local);
+                string debug = Directory.CreateDirectory(Path.Combine(Core.CodeConfig(folder),"debug")).FullName;
+                string logName = Guid.NewGuid().ToString("D") + ".txt", latest = Path.Combine(debug,"latest");
+                string debugLog = Path.Combine(debug,logName);
+                File.WriteAllText(debugLog,"");
+                if (ConfigSync.LinkAvailable(debug)) {
+                    File.WriteAllText(Path.Combine(root,logName),"");
+                    foreach (string destination in new[] { logName, debugLog, Path.Combine(root,logName), "..\\Preferences", Guid.NewGuid() + ".txt" }) {
+                        Check(ConfigSync.CreateSymbolicLink(latest,destination,2),"创建调试索引夹具");
+                        if (destination == logName || destination == debugLog) Storage.Validate(2,roaming,local);
+                        else Rejects(() => Storage.Validate(2,roaming,local),"调试索引越界或断链必须拒绝");
+                        File.Delete(latest);
+                    }
+                    File.Delete(debugLog);
+                    Check(CreateHardLink(debugLog,outside,IntPtr.Zero) && ConfigSync.CreateSymbolicLink(latest,logName,2),"调试索引硬链接夹具");
+                    Rejects(() => Storage.Validate(2,roaming,local),"调试索引不得引用硬链接");
+                    File.Delete(latest);
+                }
+                Junction(latest,target);
+                Rejects(() => Storage.Validate(2,roaming,local),"调试索引不得为目录联接");
+                Directory.Delete(latest); File.Delete(debugLog); Directory.Delete(debug);
                 // 白名单内的 skills 目录联接（mklink /J 安装的 skill）放行；指向受保护目录上级的仍拒绝，报错带路径
                 string skill = Path.Combine(Core.CodeConfig(folder), @"skills\shared");
                 Directory.CreateDirectory(Path.GetDirectoryName(skill));

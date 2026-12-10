@@ -91,6 +91,7 @@ namespace ClaudeLauncher {
 
         readonly Dictionary<int, DateTime> pending = new Dictionary<int, DateTime>();
         readonly HashSet<int> checking = new HashSet<int>();
+        readonly HashSet<int> cancelledStorageChecks = new HashSet<int>();
         readonly Dictionary<int, string> errors = new Dictionary<int, string>();
         readonly Dictionary<int, LaunchRecord> launched = new Dictionary<int, LaunchRecord>();
         readonly HashSet<int> incompleteDeletes = new HashSet<int>();
@@ -1873,10 +1874,11 @@ namespace ClaudeLauncher {
                 var found = instances.Where(x => x.Number == n).ToList();
                 bool hasData = HasData(n), isChecking = checking.Contains(n), starting = pending.ContainsKey(n), incomplete = incompleteDeletes.Contains(n);
                 bool visible = incomplete || Core.Visible(n, instances, busy, x => x == n && hasData);
-                bool broken = !healthy || errors.ContainsKey(n) || incomplete;
+                bool cancelled = errors.ContainsKey(n) && cancelledStorageChecks.Contains(n);
+                bool broken = !healthy || (errors.ContainsKey(n) && !cancelled) || incomplete;
                 string state = !healthy && starting ? "启动状态待确认" : !healthy ? "状态读取失败" : incomplete ? "删除未完成 · 请重试删除" : isChecking ? "正在检查…" : starting ? "正在启动…" :
-                    found.Count > 1 ? "运行中 · 多个实例，请检查" : found.Count == 1 ? "运行中" : errors.ContainsKey(n) ? "未运行 · 操作失败" : "未运行";
-                string dot = broken ? "#D0533F" : starting || isChecking ? "#E0A23A" : found.Count > 0 ? "#3BAA6E" : "#B9B1A7";
+                    found.Count > 1 ? "运行中 · 多个实例，请检查" : found.Count == 1 ? "运行中" : cancelled ? "已取消打开" : errors.ContainsKey(n) ? "未运行 · 操作失败" : "未运行";
+                string dot = broken ? "#D0533F" : starting || isChecking || (cancelled && found.Count == 0) ? "#E0A23A" : found.Count > 0 ? "#3BAA6E" : "#B9B1A7";
                 Card card = cards[n];
                 card.Root.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
                 card.Status.Text = state == "未运行" ? "" : state; card.Status.Foreground = B(broken ? "#C9604A" : Ink);
@@ -2370,7 +2372,7 @@ namespace ClaudeLauncher {
         async Task CheckAndOpen(int number, int expectedPid, bool create, string link, ManualOpen attempt) {
             if(attempt==null)attempt=new ManualOpen(null,number,null);
             if (IsBusy(number)) return;
-            checking.Add(number); errors.Remove(number); Render();
+            checking.Add(number); errors.Remove(number); cancelledStorageChecks.Remove(number); Render();
             try {
             Message("正在检查账号 " + Two(number) + " 的存储…", false);
             // 只对本次点击有效，下次点击重新检查、重新警告（SPEC 存储校验）。
@@ -2384,7 +2386,11 @@ namespace ClaudeLauncher {
                 if (riskAccepted && !(problem is StorageNotFolderException)) return true;
                 errors[number] = problem.Message; Message("账号 " + Two(number) + "：" + problem.Message, true);
                 if (problem is StorageNotFolderException) { Alert("账号存储隔离检查未通过", problem.Message); return false; }
-                if (Ask("账号存储隔离检查未通过", problem.Message + "\n\n继续可能让账号之间共用数据，登录状态或配置可能互相影响。启动器不会修改这些文件。", new[] { "取消", "仍然继续" }, 0, 0) != 1) { attempt.Note("cancelled"); return false; }
+                if (Ask("账号存储隔离检查未通过", problem.Message + "\n\n继续可能让账号之间共用数据，登录状态或配置可能互相影响。启动器不会修改这些文件。", new[] { "取消", "仍然继续" }, 0, 0) != 1) {
+                    cancelledStorageChecks.Add(number);
+                    Message("账号 " + Two(number) + "：已取消打开。", false);
+                    attempt.Note("cancelled"); return false;
+                }
                 riskAccepted = true; errors.Remove(number);
                 return true;
             };

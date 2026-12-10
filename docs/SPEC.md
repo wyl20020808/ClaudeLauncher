@@ -278,7 +278,9 @@ macOS（`src/main.m`）和 Windows（`windows/`）各自原生实现，共同遵
 只检查元数据，从不读取内容。目录及各级上级不得为链接或非目录；以下存储项不得为链接、非本人所有、与账号目录外共用的普通文件硬链接：
 `Cookies`、`Cookies-journal`、`Network`、`Local Storage`、`Session Storage`、`IndexedDB`、`Partitions`、`Local State`、`Preferences`、`config.json`、`Cache`、`Code Cache`、`Service Worker`、`ClaudeCodeConfig`。
 
-配置同步链接例外（2026-10-30，修复链接模式导致 02～10 无法启动）：`ClaudeCodeConfig` 内只有配置同步可放置的条目（顶层 `settings.json`、顶层 `*.md`，`skills`、`agents`、`commands`、`output-styles` 的直接子项，不含点开头的名称）可以是符号链接。链接目标解析后须由当前用户所有（目标不存在时跳过所有者判断），不得是 `~/.claude.json`、启动器数据目录，也不得位于账号数据目录或 `~/.claude` 内的白名单条目之外，不得是这些目录的上级。`ClaudeCodeConfig` 或分类目录本身是链接、其他位置的链接仍判为未通过。只看链接元数据，不打开目标内容。[Windows] 目标判定已按本段实现（`ConfigSync.TargetAllowed`）。差异：Windows 还检查目标内容树（硬链接、所有者、大小上限），目标不存在时判为未通过；只解析一层链接，下一层由内容树检查拒绝身份或凭据文件名。[Windows] 同一位置的目录联接（junction，`mklink /J`，无需开发者模式；2026-11-13 客户机 02 的 skills 由此安装）按符号链接同样判定，只接受盘符绝对路径，卷挂载点拒绝；未通过时提示带出链接路径。
+配置同步链接例外（2026-10-30，修复链接模式导致 02～10 无法启动）：除下文的调试日志索引外，`ClaudeCodeConfig` 内只有配置同步可放置的条目（顶层 `settings.json`、顶层 `*.md`，`skills`、`agents`、`commands`、`output-styles` 的直接子项，不含点开头的名称）可以是符号链接。链接目标解析后须由当前用户所有（目标不存在时跳过所有者判断），不得是 `~/.claude.json`、启动器数据目录，也不得位于账号数据目录或 `~/.claude` 内的白名单条目之外，不得是这些目录的上级。`ClaudeCodeConfig` 或分类目录本身是链接、超出这些例外的链接仍判为未通过。只看链接元数据，不打开目标内容。[Windows] 目标判定已按本段实现（`ConfigSync.TargetAllowed`）。差异：Windows 还检查目标内容树（硬链接、所有者、大小上限），目标不存在时判为未通过；只解析一层链接，下一层由内容树检查拒绝身份或凭据文件名。[Windows] 同一位置的目录联接（junction，`mklink /J`，无需开发者模式；2026-11-13 客户机 02 的 skills 由此安装）按符号链接同样判定，只接受盘符绝对路径，卷挂载点拒绝；未通过时提示带出链接路径。
+
+调试日志索引（2026-12-10，两端）：仅接受固定位置 `ClaudeCodeConfig/debug/latest`。链接须直接指向同目录中已存在的 `<会话 UUID>.txt`，可以是文件名或该文件的绝对路径。只检查目录项和文件元数据，目标须通过现有所有者检查且是单链接普通文件。跨账号、断链、二次链接、目录联接及其他目标均继续触发隔离提示。macOS 另要求调试目录和目标不可由组或其他用户写入。
 
 账号内硬链接例外（2026-11-06 引入，2026-11-08 收紧）：Claude Code 的 `file-history` 会在会话续接／分叉时把检查点备份硬链接到新会话目录（此前本机实测 695 个文件中 178 个，全部在同一 `file-history` 内）。[Windows] 用 `FindFirstFileNameW`／`FindNextFileNameW` 列出全部名字；账号内的每个名字只能位于本账号 `ClaudeCodeConfig/file-history/` 下，或符合 `ClaudeCodeConfig/projects/<一层项目目录>/<UUID>.jsonl`、`ClaudeCodeConfig/projects/<一层项目目录>/<UUID>/subagents/agent-<字母数字代理 ID>.jsonl`。不再放行任意“全部名字在账号内”的硬链接：`Preferences`、`Network/Cookies`、`.claude.json`、`settings.json`、缓存或其他位置的名字混入，一律整体拒绝，防止敏感数据借用会话豁免；单链接文件的检查不因此扩大。每个别名都检查目录链、文件类型、所有者及卷序列号／文件 ID；只读元数据，不打开内容。[macOS] 当前代码保持原样，只统计本账号 `ClaudeCodeConfig/file-history` 内各 `(st_dev, st_ino)` 的目录项数量，等于 `st_nlink` 才放行；尚未实现 Windows 的会话记录范围。
 
@@ -286,7 +288,7 @@ macOS（`src/main.m`）和 Windows（`windows/`）各自原生实现，共同遵
 
 未通过时的处理（2026-10-30 用户决定：本地风险警告，不阻止启动）：
 
-- 启动或打开账号：弹警告列出原因和可能的影响，按钮为“取消”（默认，回车即取消）和“仍然继续”。选择继续后，本次启动不再因隔离检查中止（含启动前复核和创建目录后的复核）；下次点击重新检查、重新警告，不记住选择。取消时账号保留错误状态，不启动。启动器不修改、不修复这些文件。
+- 启动或打开账号：弹警告列出原因和可能的影响，按钮为“取消”（默认，回车即取消）和“仍然继续”。选择继续后，本次启动不再因隔离检查中止（含启动前复核和创建目录后的复核）；下次点击重新检查、重新警告，不记住选择。取消时卡片显示“已取消打开”，悬停可看隔离检查原因。macOS 的账号内部存储项在提示和日志中使用账号相对路径。启动器不修改、不修复这些文件。
 - 仍然阻止：删除账号（路径异常时绝不移动数据）、同步会话到账号（会写账号数据）。账号路径已存在但不是目录时无法启动，也仍然阻止。
 - 网络环境检测不受本段影响，见「启动与激活」。
 - [Windows] 已实现。“本次启动”含托盘实例重新打开时的复核；Windows 没有“登记项目到账号”操作。

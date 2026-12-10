@@ -152,11 +152,34 @@ static BOOL SharedConfigLinkAllowed(NSString *path, NSString *config) {
     }
     return YES;
 }
+// Claude Code points debug/latest at debug/<session UUID>.txt. Inspect both directory entries without opening the log.
+static BOOL DebugLogLinkAllowed(NSString *path, NSString *config) {
+    if (!config || ![path isEqual:[config stringByAppendingPathComponent:@"debug/latest"]]) return NO;
+    NSString *folder = path.stringByDeletingLastPathComponent;
+    int fd = OpenLogDirectory(folder,NO);
+    if (fd < 0) return NO;
+    struct stat info;
+    char buffer[PATH_MAX];
+    ssize_t count = readlinkat(fd,"latest",buffer,sizeof(buffer));
+    NSString *target = count > 0 && (size_t)count < sizeof(buffer) ? [[NSString alloc] initWithBytes:buffer length:count encoding:NSUTF8StringEncoding] : nil;
+    NSString *name = target.lastPathComponent;
+    BOOL allowed = name.length == 40 && [name.pathExtension isEqual:@"txt"] && [[NSUUID alloc] initWithUUIDString:name.stringByDeletingPathExtension] &&
+        ([target isEqual:name] || [target isEqual:[folder stringByAppendingPathComponent:name]]) &&
+        fstat(fd,&info) == 0 && !(info.st_mode & 0022) &&
+        fstatat(fd,"latest",&info,AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(info.st_mode) && info.st_uid == getuid() &&
+        fstatat(fd,name.fileSystemRepresentation,&info,AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(info.st_mode) && info.st_uid == getuid() && info.st_nlink == 1 && !(info.st_mode & 0022);
+    close(fd);
+    return allowed;
+}
 // Claude Code hard-links identical checkpoint backups between sessions of one account (file-history/<session>/<hash>@vN).
 // Counts regular files there by inode; a hard link passes only when all of its links were found inside this account's file-history.
 static NSDictionary<NSString *,NSNumber *> *FileHistoryLinkCounts(NSString *config) {
     NSMutableDictionary<NSString *,NSNumber *> *counts = [NSMutableDictionary dictionary];
     NSString *history = [config stringByAppendingPathComponent:@"file-history"];
+    struct stat root;
+    if (lstat(config.fileSystemRepresentation,&root) != 0 || !S_ISDIR(root.st_mode) || root.st_uid != getuid() ||
+        lstat(history.fileSystemRepresentation,&root) != 0 || !S_ISDIR(root.st_mode) || root.st_uid != getuid()) return counts;
     NSMutableArray *pending = [NSMutableArray arrayWithObject:history];
     while (pending.count) {
         NSString *folder = pending.lastObject; [pending removeLastObject];
@@ -178,7 +201,7 @@ static NSString *CheckStorageNode(NSString *path, BOOL recursive, NSString *conf
     struct stat info;
     if (lstat(path.fileSystemRepresentation, &info) != 0)
         return errno == ENOENT ? nil : [NSString stringWithFormat:L(@"无法检查存储路径：%@"), path];
-    if (S_ISLNK(info.st_mode)) return SharedConfigLinkAllowed(path,config) ? nil : [NSString stringWithFormat:L(@"隔离检查失败：路径是符号链接：%@"), path];
+    if (S_ISLNK(info.st_mode)) return (SharedConfigLinkAllowed(path,config) || DebugLogLinkAllowed(path,config)) ? nil : [NSString stringWithFormat:L(@"隔离检查失败：路径是符号链接：%@"), path];
     if (!S_ISDIR(info.st_mode) && !S_ISREG(info.st_mode)) return [NSString stringWithFormat:L(@"隔离检查失败：存储类型异常：%@"), path];
     if (info.st_uid != getuid()) return [NSString stringWithFormat:L(@"隔离检查失败：目录或文件不属于当前用户：%@"), path];
     if (S_ISREG(info.st_mode) && info.st_nlink > 1 && internalLinks[[NSString stringWithFormat:@"%llu:%llu",(unsigned long long)info.st_dev,(unsigned long long)info.st_ino]].unsignedLongLongValue != (unsigned long long)info.st_nlink) return [NSString stringWithFormat:L(@"隔离检查失败：存储文件有硬链接：%@"), path];
@@ -216,7 +239,7 @@ static NSString *ValidateProfileAtPath(NSString *path, NSString *expected) {
         NSString *item = [path stringByAppendingPathComponent:relative];
         BOOL config = [relative isEqual:@"ClaudeCodeConfig"];
         failure = CheckStorageNode(item,YES,config ? item : nil,config ? FileHistoryLinkCounts(item) : nil);
-        if (failure) return failure;
+        if (failure) return [failure stringByReplacingOccurrencesOfString:[path stringByAppendingString:@"/"] withString:@""];
     }
     return nil;
 }
@@ -1298,6 +1321,7 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
 @property NSMutableSet<NSNumber *> *checking;
 @property NSMutableSet<NSNumber *> *environmentConfirmed;
 @property NSMutableSet<NSNumber *> *storageRiskAccepted;
+@property NSMutableSet<NSNumber *> *cancelledStorageChecks;
 // Only retain this launcher's successful launches; never infer configuration from a directory or read process environments.
 @property NSMutableDictionary<NSNumber *, NSRunningApplication *> *configuredApps;
 // Official-update quits (see UpdateQuits): Claude version seen while running and at the quit, launcher-asked closes, pending offers.
@@ -1344,6 +1368,7 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
         self.launchDate = NSDate.date;
         self.starting = [NSMutableDictionary dictionary]; self.errors = [NSMutableDictionary dictionary];
         self.pendingLaunches = [NSMutableSet set];
+        self.cancelledStorageChecks = [NSMutableSet set];
         self.checking = [NSMutableSet set]; self.environmentConfirmed = [NSMutableSet set]; self.storageRiskAccepted = [NSMutableSet set]; self.configuredApps = [NSMutableDictionary dictionary];
         self.runningVersions = [NSMutableDictionary dictionary]; self.quitVersions = [NSMutableDictionary dictionary]; self.closeRequested = [NSMutableSet set]; self.updateQuits = [NSMutableDictionary dictionary];
     }
@@ -2486,6 +2511,7 @@ static void TestInitialSync(void) {
         [cell addSubview:pill]; return cell;
     }
     NSTextField *field = Text(text,NSMakeRect(20,11,column.width-36,18),[NSFont systemFontOfSize:13],[column.identifier isEqual:@"time"] ? Hex(0x8A8178) : Hex(0x3A332D));
+    if ([column.identifier isEqual:@"text"]) field.lineBreakMode = NSLineBreakByTruncatingMiddle;
     field.selectable = YES; field.toolTip = text; [cell addSubview:field]; return cell;
 }
 - (void)goLogPage:(NSButton *)sender { self.logPage = sender.tag; [self reloadLogs]; }
@@ -3547,12 +3573,14 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef event, void *co
         }
         BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:ProfilePath(n)];
         NSString *state = failure ? L(@"状态读取失败") : checking ? L(@"正在检查…") : since ? (self.errors[key] ? L(@"启动响应超时") : L(@"正在启动…")) : pids.count > 1 ? L(@"运行中 · 多个实例，请检查") : pids.count ? L(@"运行中") : L(@"未运行");
-        if (!failure && !checking && !since && !pids.count && self.errors[key]) state = L(@"未运行 · 操作失败");
-        BOOL broken = failure || self.errors[key];
+        BOOL cancelled = self.errors[key] && [self.cancelledStorageChecks containsObject:key];
+        if (!failure && !checking && !since && !pids.count && self.errors[key])
+            state = cancelled ? L(@"已取消打开") : L(@"未运行 · 操作失败");
+        BOOL broken = failure || (self.errors[key] && !cancelled);
         self.statuses[n-1].stringValue = [state isEqual:L(@"未运行")] ? @"" : state; // The plain idle state needs no words; busy and error states stay.
         self.statuses[n-1].textColor = broken ? NSColor.systemRedColor : Hex(0x6E655C);
         self.statuses[n-1].toolTip = self.errors[key] ?: (pids.count ? [NSString stringWithFormat:L(@"主进程 PID：%@"),[pids componentsJoinedByString:@"、"]] : ProfilePath(n));
-        self.cards[n-1].dot = broken ? NSColor.systemRedColor : since ? Hex(0xE0A23A) : pids.count ? Hex(0x3BAA6E) : Hex(0xB9B1A7);
+        self.cards[n-1].dot = broken ? NSColor.systemRedColor : since || (cancelled && !pids.count) ? Hex(0xE0A23A) : pids.count ? Hex(0x3BAA6E) : Hex(0xB9B1A7);
         [self.cards[n-1] setNeedsDisplay:YES];
         self.buttons[n-1].title = checking ? L(@"检查中") : since ? L(@"启动中") : pids.count ? L(@"打开") : exists ? L(@"启动") : L(@"创建");
         self.buttons[n-1].enabled = !failure && !since && !checking && (!self.loginAccount || self.loginAccount == n);
@@ -3883,7 +3911,7 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
 - (void)checkAccount:(NSInteger)account allowRisk:(BOOL)allowRisk abandoned:(void (^)(NSString *))abandoned completion:(void (^)(void))completion {
     NSNumber *key = @(account);
     if (account < 1 || account > 10 || [self.checking containsObject:key] || self.starting[key]) { if(abandoned)abandoned(@"failed"); return; }
-    [self.checking addObject:key]; [self.errors removeObjectForKey:key]; [self.storageRiskAccepted removeObject:key]; [self refresh];
+    [self.checking addObject:key]; [self.errors removeObjectForKey:key]; [self.cancelledStorageChecks removeObject:key]; [self.storageRiskAccepted removeObject:key]; [self refresh];
     ValidateProfileAsync(ProfilePath(account), ^(NSString *failure) {
         if (failure) {
             self.errors[key] = failure;
@@ -3897,7 +3925,12 @@ NSString *CloseAccountBlocker(NSArray *expected, NSArray *pids, BOOL busy, BOOL 
             [warning addButtonWithTitle:L(@"取消")]; [warning addButtonWithTitle:L(@"仍然继续")];
             BOOL proceed = [warning runModal] == NSAlertSecondButtonReturn;
             [self.checking removeObject:key];
-            if (!proceed) { if(abandoned)abandoned(@"cancelled"); [self refresh]; return; }
+            if (!proceed) {
+                [self.cancelledStorageChecks addObject:key];
+                self.message.stringValue = [NSString stringWithFormat:L(@"账号 %02ld：已取消打开。"),(long)account];
+                if(abandoned)abandoned(@"cancelled");
+                [self refresh]; return;
+            }
             [self.storageRiskAccepted addObject:key];
         } else [self.checking removeObject:key];
         completion();
@@ -4478,9 +4511,28 @@ static int SelfTest(void) {
         NSCAssert([fm createDirectoryAtPath:nested withIntermediateDirectories:YES attributes:nil error:nil],@"nested Code fixture");
         NSString *nestedLink = [nested stringByAppendingPathComponent:@"shared"];
         NSCAssert([fm createSymbolicLinkAtPath:nestedLink withDestinationPath:b error:nil],@"nested shared-storage fixture");
-        NSCAssert(ValidateProfileAtPath(a,a),@"recursive background policy still rejects deeply nested links");
+        NSString *nestedFailure = ValidateProfileAtPath(a,a);
+        NSCAssert([nestedFailure containsString:@"ClaudeCodeConfig/projects/shared"] && ![nestedFailure containsString:root],@"show the rejected path relative to this account");
         NSCAssert([fm removeItemAtPath:nestedLink error:nil],@"remove generated nested link only");
         NSCAssert(!ValidateProfileAtPath(a,a),@"safe nested profile remains usable");
+        NSString *debug = [a stringByAppendingPathComponent:@"ClaudeCodeConfig/debug"];
+        NSString *latest = [debug stringByAppendingPathComponent:@"latest"];
+        NSString *logName = [NSUUID.UUID.UUIDString stringByAppendingString:@".txt"];
+        NSString *logFile = [debug stringByAppendingPathComponent:logName];
+        NSCAssert([fm createDirectoryAtPath:debug withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil] &&
+                  [fm createFileAtPath:logFile contents:nil attributes:@{NSFilePosixPermissions:@0600}] &&
+                  [fm createFileAtPath:[b stringByAppendingPathComponent:logName] contents:nil attributes:nil],@"synthetic debug folder and other profile's log");
+        for (NSString *target in @[logName,logFile,[b stringByAppendingPathComponent:logName],@"../Preferences",
+                                    [NSUUID.UUID.UUIDString stringByAppendingString:@".txt"]]) {
+            NSCAssert(symlink(target.fileSystemRepresentation,latest.fileSystemRepresentation) == 0,@"debug index fixture");
+            BOOL sibling = [target isEqual:logName] || [target isEqual:logFile];
+            NSCAssert((ValidateProfileAtPath(a,a) == nil) == sibling,@"only a direct link to an existing sibling log passes");
+            NSCAssert(unlink(latest.fileSystemRepresentation) == 0,@"remove fixture index");
+        }
+        NSCAssert(symlink(logName.fileSystemRepresentation,latest.fileSystemRepresentation) == 0 && unlink(logFile.fileSystemRepresentation) == 0,@"replace synthetic target");
+        NSCAssert(linkat(AT_FDCWD,marker.fileSystemRepresentation,AT_FDCWD,logFile.fileSystemRepresentation,0) == 0 && ValidateProfileAtPath(a,a),@"hardlinked log rejected");
+        NSCAssert(unlink(logFile.fileSystemRepresentation) == 0 && symlink(marker.fileSystemRepresentation,logFile.fileSystemRepresentation) == 0 && ValidateProfileAtPath(a,a),@"chained link rejected");
+        NSCAssert([fm removeItemAtPath:debug error:nil],@"remove synthetic debug folder");
         // Checkpoint backups hard-linked between sessions of the same account pass; a link leaving file-history still fails.
         NSString *historyA = [a stringByAppendingPathComponent:@"ClaudeCodeConfig/file-history/s1"], *historyB = [a stringByAppendingPathComponent:@"ClaudeCodeConfig/file-history/s2"];
         NSCAssert([fm createDirectoryAtPath:historyA withIntermediateDirectories:YES attributes:nil error:nil] && [fm createDirectoryAtPath:historyB withIntermediateDirectories:YES attributes:nil error:nil],@"file-history fixture");
