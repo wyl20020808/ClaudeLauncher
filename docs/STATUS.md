@@ -8,7 +8,9 @@ macOS 从 DMG 挂载运行，Apple Silicon 和 Intel 两种架构的自检、14 
 
 Windows 在原生 NTFS 上核对了相对、绝对、跨目录和断开的文件链接。账号操作及设置同步 184 项、会话同步 497 项、安装成功／回滚／拒绝篡改 3 个场景通过。交付的安装包在临时 Windows 主机上静默安装，主程序和采集器与打包输入逐字节校验一致，实装版通过 343 项自检。[安装包验证记录](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48501217511) · [会话与账号验证记录](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48501671650)
 
-Windows 启动器界面回归通过 500 项断言。完整界面套件在托管机上未全部通过：2.0.0 和 2.0.1 都曾停在网络采集器权限断言，一次重复运行还遇到 Windows 回收站无法清理临时夹具。以上测试只使用合成数据。[界面测试与基线记录](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48502075364)
+Windows 启动器界面回归通过 500 项断言。完整界面套件在托管机上未全部通过。单独对照网络监测界面时，2.0.0 与 2.0.1 在同一台机器上停在相同的采集器权限断言。一次完整套件重复运行还遇到 Windows 回收站无法清理临时夹具。以上测试只使用合成数据。[同机对照与界面回归](https://github.com/wyl20020808/ClaudeLauncher/actions/runs/48502635806)
+
+两端修复源码为 `fe1627d`。两个安装包已上传至仓库草稿，从 GitHub 取回的文件均与本地逐字节一致。正式自动更新仍指向原版本。[安装包草稿](https://github.com/wyl20020808/ClaudeLauncher/releases/tag/untagged-dae4b77f5fe6dedcd12c)
 
 | 安装包 | 字节数 | SHA-256 |
 | --- | ---: | --- |
