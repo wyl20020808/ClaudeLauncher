@@ -8,10 +8,10 @@ using Microsoft.Win32;
 namespace ClaudeLauncher {
     // 启动器自己的偏好（SPEC 系统设置 [Windows]）：%LOCALAPPDATA%\Claude-MultiLauncher\settings.json，不写 Claude 数据。
     public sealed class LauncherSettings {
-        public bool CloseToBackground = true, ShowTray = true, RememberPage, RestoreMinimized = true, ShowArtwork = true, ShowUsage = true, LocalNotifications = true, NotificationSound, AllowUpdates;
+        public bool CloseToBackground = true, ShowTray = true, RememberPage, ShowArtwork = true, ShowUsage = true, LocalNotifications = true, NotificationSound, AllowUpdates;
         public string StartPage = "instances";
         public int AccountSort, Theme = 1, Language;
-        public bool GlobalHotkeys, AutoNetworkRecording;
+        public bool AutoNetworkRecording;
         public int RefreshInterval = 3, LogLimit = 500, UsageAlert = 80;
         // 读取失败的原因（已回落默认）；由调用方决定是否记录。
         public string LoadError;
@@ -28,8 +28,8 @@ namespace ClaudeLauncher {
         // 固定键顺序的设置值，用于保存、导出与比较。
         public Dictionary<string, object> Values() {
             return new Dictionary<string, object> {
-                { "theme", Theme }, { "language", Language }, { "globalHotkeys", GlobalHotkeys }, { "accountSort", AccountSort }, { "usageAlert", UsageAlert }, { "closeToBackground", CloseToBackground }, { "showTray", ShowTray }, { "rememberPage", RememberPage }, { "startPage", StartPage },
-                { "refreshInterval", RefreshInterval }, { "restoreMinimized", RestoreMinimized }, { "showArtwork", ShowArtwork }, { "showUsage", ShowUsage }, { "logLimit", LogLimit },
+                { "theme", Theme }, { "language", Language }, { "accountSort", AccountSort }, { "usageAlert", UsageAlert }, { "closeToBackground", CloseToBackground }, { "showTray", ShowTray }, { "rememberPage", RememberPage }, { "startPage", StartPage },
+                { "refreshInterval", RefreshInterval }, { "showArtwork", ShowArtwork }, { "showUsage", ShowUsage }, { "logLimit", LogLimit },
                 { "localNotifications", LocalNotifications }, { "notificationSound", NotificationSound }, { "allowUpdates", AllowUpdates }, { "autoNetworkRecording", AutoNetworkRecording } };
         }
         // 逐项按类型与可选值校验，异常项回落默认；不接受未知键以外的任何路径、命令或地址。
@@ -37,13 +37,12 @@ namespace ClaudeLauncher {
             var d = new LauncherSettings();
             return new LauncherSettings {
                 Theme = Pick(values,"theme",new[]{0,1,2},d.Theme), Language = Pick(values,"language",new[]{0,1},d.Language),
-                GlobalHotkeys = Flag(values, "globalHotkeys", d.GlobalHotkeys),
                 AutoNetworkRecording = Flag(values, "autoNetworkRecording", false),
                 AccountSort = Pick(values, "accountSort", new[] { 0, 1, 2 }, d.AccountSort),
                 UsageAlert = Pick(values, "usageAlert", new[] { 0, 70, 80, 90 }, d.UsageAlert),
                 CloseToBackground = Flag(values, "closeToBackground", d.CloseToBackground), ShowTray = Flag(values, "showTray", d.ShowTray),
                 RememberPage = Flag(values, "rememberPage", d.RememberPage), StartPage = Pick(values, "startPage", Pages, d.StartPage),
-                RefreshInterval = Pick(values, "refreshInterval", Intervals, d.RefreshInterval), RestoreMinimized = Flag(values, "restoreMinimized", d.RestoreMinimized),
+                RefreshInterval = Pick(values, "refreshInterval", Intervals, d.RefreshInterval),
                 ShowArtwork = Flag(values, "showArtwork", d.ShowArtwork), ShowUsage = Flag(values, "showUsage", d.ShowUsage), LogLimit = Pick(values, "logLimit", LogLimits, d.LogLimit),
                 LocalNotifications = Flag(values, "localNotifications", d.LocalNotifications), NotificationSound = Flag(values, "notificationSound", d.NotificationSound),
                 AllowUpdates = Flag(values, "allowUpdates", d.AllowUpdates) };

@@ -297,12 +297,14 @@ internal static partial class PackagedMasterChecks {
             Set(ui,"AskOverride",(Func<string,string,string[],int,int,int>)((title,msg,buttons,c,d)=>Array.IndexOf(buttons,"仍然启动")));
             Set(ui,"ScanProvider",(Func<Task<List<Instance>>>)(()=>Task.FromResult(scan())));
             Set(ui,"LaunchProvider",(Func<int,string,bool,string,Action,LaunchRecord>)((n,path,risk,link,dispatch)=>{dispatch();return launch(n,"manual-");}));
-            int focused=0;
             Set(ui,"WindowFor",(Func<int,IntPtr>)(id=>new IntPtr(id)));
-            Set(ui,"FocusWindow",(Func<IntPtr,bool>)(handle=>{
-                focused=handle.ToInt32();operations.Add("focus-"+scan().Single(r=>r.ProcessId==focused).Number);return true;
-            }));
-            Set(ui,"ForegroundProcess",(Func<int>)(()=>focused));
+            // 旧发布包的激活路径只能打到测试替身，保留历史包回归能力。
+            bool legacyFocus=ui.GetType().GetField("FocusWindow",member)!=null;
+            if(legacyFocus) {
+                int focused=0;
+                Set(ui,"FocusWindow",(Func<IntPtr,bool>)(h=>{focused=h.ToInt32();operations.Add("focus-"+scan().Single(r=>r.ProcessId==focused).Number);return true;}));
+                Set(ui,"ForegroundProcess",(Func<int>)(()=>focused));
+            }
             Call(ui,"Snapshot",0,rows);
             Call(ui,"Apply",rows);
             monitor=Call(ui,"EnsureNetworkMonitor");
@@ -332,7 +334,7 @@ internal static partial class PackagedMasterChecks {
             };
             clickAccount(1,"window");Call(ui,"Apply",scan());
             clickAccount(1,"tray");clickAccount(2,"window");
-            Check(operations.SequenceEqual(new[]{"external-2","manual-1","focus-1","focus-2"}),"Independent operation log for packaged A/B");
+            Check(operations.SequenceEqual(legacyFocus ? new[]{"external-2","manual-1","focus-1","focus-2"} : new[]{"external-2","manual-1"}),"Independent operation log for packaged A/B");
             var identified=scan();
             VerifyRootsCommand(monitor,identified,rendererPid,accountPids[1]);
             foreach(var item in identified)ObserverPermissions.CheckFixtureProcess(Field<Process>(monitor,"worker"),item.ProcessId,item.Executable,item.Started);
@@ -373,7 +375,7 @@ internal static partial class PackagedMasterChecks {
             var pick=Field<ComboBox>(monitor,"account");
             pick.SelectedIndex=1;
             Call(monitor,"Preview",selected);
-            Wait(()=>report.Text.Contains("已核实由 Master 启动") && report.Text.Contains("通过 Master 激活已有实例"),"New worker reads cold launch and separate activation");
+            Wait(()=>report.Text.Contains("已核实由 Master 启动") && report.Text.Contains("通过 Master 激活已有实例")==legacyFocus,"New worker reads cold launch without activation");
             Check(HasSocket(report.Text,"本机连接，上游未知","TCP") && HasSocket(report.Text,"本地端点，目的地未知","UDP"),"Account 01 has a verified TCP connection and a bound UDP endpoint");
             pick.SelectedIndex=2;
             Call(monitor,"Preview",selected);
@@ -381,8 +383,8 @@ internal static partial class PackagedMasterChecks {
             Wait(()=>report.Text.Contains(target),"History reports selected second account");
             Check(!report.Text.Contains("账号 01 · 本次运行 PID"),"Selected report excludes first account");
             Check(HasSocket(report.Text,"本机连接，上游未知","TCP") && HasSocket(report.Text,"本地端点，目的地未知","UDP"),"Independent account 02 has its own TCP connection and bound UDP endpoint");
-            Check(report.Text.Contains("启动来源未知") && report.Text.Contains("通过 Master 激活已有实例")
-                && !report.Text.Contains("已核实由 Master 启动"),"Independent fixture startup stays unknown after activation");
+            Check(report.Text.Contains("启动来源未知") && report.Text.Contains("通过 Master 激活已有实例")==legacyFocus
+                && !report.Text.Contains("已核实由 Master 启动"),"Independent fixture startup stays unknown after status check");
             var runs=Field<ComboBox>(monitor,"runs");runs.SelectedIndex=0;
             Check(runs.Items.Count==1 && report.Text.Substring(report.SelectionStart).StartsWith(target),"Locate the selected run");
             const string selectedLabel="其中可核实为本次事后所选文件　";

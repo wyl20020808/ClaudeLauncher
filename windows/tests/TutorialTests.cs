@@ -102,7 +102,7 @@ internal static class TutorialTests {
         // 文档：Windows 自己的内容，只有内嵌图片，没有链接和网页控件。
         foreach (bool english in new[] { false, true }) {
             string markdown = Tutorial.Guide(english);
-            Check(markdown != null && markdown.Contains("Ctrl+1"), "Windows guide is embedded");
+            Check(markdown != null && markdown.Contains(english ? "taskbar" : "任务栏") && !markdown.Contains("Ctrl+1"), "Windows guide is embedded");
             foreach (string mac in new[] { "⌘", "Finder", "Dock", "Mac" }) Check(!markdown.Contains(mac), "no macOS wording: " + mac);
             var document = Tutorial.Document(markdown);
             Check(Tree(document).OfType<Image>().Count() == 3 && Tree(document).OfType<Image>().All(i => i.Source != null), "three embedded pictures");

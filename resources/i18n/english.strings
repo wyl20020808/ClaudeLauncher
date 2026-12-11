@@ -1019,3 +1019,14 @@
 "用 1 分钟认识账号、项目、同步会话和最近会话。引导期间不会启动账号，也不会改动任何数据。" = "Take a minute to meet accounts, projects, session sync and recent sessions. Nothing starts and no data changes during the tour.";
 "各账号的会话按修改时间排在一起，最新的在最上面。点一行的“同步到…”，选目标账号，就能预览并同步。进入这一页时才读取会话列表。" = "Every account's sessions in one list, newest change first. Click “Sync to…” on a row and pick the target to preview and sync. The list is read only when you open this page.";
 "实例管理：点击整张卡片启动或打开账号；更多菜单可启动、打开、关闭或删除。\n最近会话：各账号的会话按修改时间排在一起，可直接同步到其他账号。\n项目管理：维护公共目录入口；所有写入均需明确操作。\n日志记录：筛选、搜索、翻页、导出当前结果；重启和更新后保留。\n系统设置：更改即时保存并生效，恢复默认不会处理账号数据。\n\n启动器不查询 Claude 服务、不读取凭据，不控制官方客户端自身正常联网。" = "Instances: click a card to launch or open that account; the More menu launches, opens, closes or deletes it.\nRecent sessions: every account's sessions by last change, each ready to sync to another account.\nProjects: keep shared folder entries; every write needs an explicit action.\nLogs: filter, search, page and export the current results; kept across restarts and updates.\nSettings: changes are saved and applied immediately; restoring defaults never touches account data.\n\nThe launcher never queries Claude services or reads credentials, and does not control the official client's own networking.";
+"查看状态" = "View status";
+"已运行的账号请从任务栏或 Claude 托盘图标打开。" = "Use the taskbar or the Claude tray icon to open a running account.";
+"账号 %@ 已在运行，请从任务栏或 Claude 托盘图标打开。" = "Account %@ is already running. Use the taskbar or the Claude tray icon to open it.";
+"账号 %@ 状态已变化，本次未启动。" = "The status of account %@ changed. No launch was requested.";
+"账号 %@ 已打开。" = "Account %@ has opened.";
+"未能核实本次启动的窗口。请从任务栏或 Claude 托盘图标查看。" = "Could not verify the window for this launch. Check the taskbar or the Claude tray icon.";
+"账号 %@：未能核实本次启动的窗口。请从任务栏或 Claude 托盘图标查看。" = "Could not verify the window for account %@. Check the taskbar or the Claude tray icon.";
+"目标账号已在运行，本次未启动。" = "The account is already running. No launch was requested.";
+"启动账号与查看状态" = "Start an account or check its status";
+"点击卡片可查看运行状态。未运行的账号需确认后启动；已运行的账号请从任务栏或 Claude 托盘图标打开。" = "Click a card to check its status. Confirm to start a stopped account. Use the taskbar or the Claude tray icon to open a running account.";
+"本次启动确认已失效。请在需要时重新点击。" = "This launch confirmation has expired. Click again when you want to start the account.";

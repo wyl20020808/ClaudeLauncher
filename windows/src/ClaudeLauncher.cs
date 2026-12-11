@@ -292,11 +292,13 @@ namespace ClaudeLauncher {
             return LaunchWithReceipt(number, executable, riskAccepted, link).ProcessId;
         }
         internal static LaunchRecord LaunchWithReceipt(int number, string executable, bool riskAccepted, string link, Action dispatch = null) {
-            Diagnostics.Write("account_launch", "slot=" + number + "; claude=" + executable + (link == null ? "" : "; link=code/new"));
             if (DeletionJournal.IsPending(number, ProfileDeletion.Local)) throw new IOException("该账号删除未完成，请先重试删除。");
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
             var info = PrepareLaunch(number, executable, Root, link);
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
+            // 存储复核可能耗时；发送启动请求前再次确认目标仍已退出。
+            EnsureColdStart(number, Scan());
+            Diagnostics.Write("account_launch", "slot=" + number + "; claude=" + executable + (link == null ? "" : "; link=code/new"));
             if (dispatch != null) dispatch();
             DateTime requested = DateTime.UtcNow;
             using (var child = Process.Start(info)) return LaunchRecord.FromChild(child, requested);
@@ -326,6 +328,9 @@ namespace ClaudeLauncher {
                 info.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = CodeConfig(folder);
             } else info.EnvironmentVariables.Remove("CLAUDE_CONFIG_DIR"); // 01 用官方默认，不继承启动器自身的变量。
             return info;
+        }
+        internal static void EnsureColdStart(int number, IEnumerable<Instance> snapshot) {
+            if (Running(number, snapshot)) throw new InvalidOperationException("目标账号已在运行，本次未启动。");
         }
         public static bool NeedsLaunch(int number, IEnumerable<Instance> running) {
             Folder(number, Root);
@@ -384,10 +389,7 @@ namespace ClaudeLauncher {
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr window);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
-        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
-        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string name);
         [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
         public static IntPtr WindowFor(int processId) {
@@ -414,11 +416,7 @@ namespace ClaudeLauncher {
             catch(System.ComponentModel.Win32Exception) { return false; }
         }
         public static int ForegroundProcess() { uint process; GetWindowThreadProcessId(GetForegroundWindow(), out process); return (int)process; }
-        public static bool Focus(IntPtr window) {
-            if (window == IntPtr.Zero) return false;
-            ShowWindow(window, IsIconic(window) ? 9 : 5);
-            return SetForegroundWindow(window);
-        }
+
     }
 
     public static class Program {
@@ -449,13 +447,7 @@ namespace ClaudeLauncher {
                 if (!owns) {
                     Diagnostics.Write("existing_launcher", "复用已打开的启动器");
                     try { using (var signal = EventWaitHandle.OpenExisting(ShowSignalName)) signal.Set(); return 0; }
-                    catch (WaitHandleCannotBeOpenedException) { } // 旧版本没有该信号，退回按标题查找窗口。
-                    for (int i = 0; i < 15; i++) {
-                        IntPtr existing = Native.FindWindow(null, LauncherUI.Title);
-                        if (existing == IntPtr.Zero) existing = Native.FindWindow(null, "Claude 多开启动器");
-                        if (existing != IntPtr.Zero) { Native.Focus(existing); return 0; }
-                        Thread.Sleep(150);
-                    }
+                    catch (WaitHandleCannotBeOpenedException) { } // 旧版未提供启动器专用信号时不改变任何窗口。
                     return 0;
                 }
                 try {

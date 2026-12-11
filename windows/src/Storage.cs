@@ -661,11 +661,11 @@ namespace ClaudeLauncher {
             // SPEC 系统设置 [Windows]：默认值、逐项校验（异常项只回落该项）、全部字段往返、导出不含账号数据、上次页面白名单。
             var defaults = new LauncherSettings();
             Check(defaults.CloseToBackground && defaults.ShowTray && !defaults.RememberPage && defaults.StartPage == "instances" && defaults.RefreshInterval == 3 &&
-                defaults.RestoreMinimized && defaults.ShowArtwork && defaults.LogLimit == 500 && defaults.LocalNotifications && !defaults.NotificationSound && !defaults.AllowUpdates, "设置默认值与 SPEC 不符");
+                defaults.ShowArtwork && defaults.LogLimit == 500 && defaults.LocalNotifications && !defaults.NotificationSound && !defaults.AllowUpdates, "设置默认值与 SPEC 不符");
             File.WriteAllText(settingsFile, "{\"version\":1,\"refreshInterval\":0,\"logLimit\":999999,\"startPage\":\"C:\\\\Windows\",\"showTray\":\"yes\",\"closeToBackground\":false,\"unknown\":true}");
             var mixed = LauncherSettings.Load(settingsFile);
             Check(mixed.RefreshInterval == 3 && mixed.LogLimit == 500 && mixed.StartPage == "instances" && mixed.ShowTray && !mixed.CloseToBackground && mixed.LoadError == null, "单项异常只应回落该项");
-            var changed = new LauncherSettings { CloseToBackground = false, ShowTray = false, RememberPage = true, StartPage = "logs", RefreshInterval = 5, RestoreMinimized = false,
+            var changed = new LauncherSettings { CloseToBackground = false, ShowTray = false, RememberPage = true, StartPage = "logs", RefreshInterval = 5,
                 ShowArtwork = false, LogLimit = 100, LocalNotifications = false, NotificationSound = true, AllowUpdates = true };
             changed.Save(settingsFile);
             Check(LauncherSettings.Load(settingsFile).SameAs(changed) && !changed.SameAs(defaults) && changed.Clone().SameAs(changed), "设置往返或比较错误");

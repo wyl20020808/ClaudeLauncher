@@ -5,10 +5,10 @@
 ; （%APPDATA%\Claude-*、%LOCALAPPDATA%\Claude-Data、商店版 Packages 目录）或启动器日志/状态目录。
 
 #ifndef AppVersion
-  #define AppVersion "2.0.1"
+  #define AppVersion "2.0.2"
 #endif
 #ifndef FileVersion
-  #define FileVersion "2.0.1.0"
+  #define FileVersion "2.0.2.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\artifacts\bin\ClaudeLauncher.exe"
@@ -40,8 +40,8 @@ UninstallDisplayName=Claude Master
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-; 只关闭占用本程序文件的进程（即启动器本身），不涉及 Claude。
-CloseApplications=yes
+; 不通过 Restart Manager 请求关闭其他程序，只使用下方核对路径和 PID 的启动器退出流程。
+CloseApplications=no
 RestartApplications=no
 
 [Languages]

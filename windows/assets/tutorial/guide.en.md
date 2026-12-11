@@ -2,12 +2,12 @@
 
 The launcher manages several Claude accounts on one Windows PC. This guide covers the four core things. Everything stays on your PC, and nothing is sent to Claude.
 
-## Accounts: start, switch, create
+## Start, check, or create an account
 
 ![Instances page: one card per account](guide-instances.en.jpg)
 
 - **Start**: when an account isn't running, click anywhere on its card. The launcher checks your local network setup first and opens Claude after you confirm.
-- **Switch**: when an account is running, click anywhere on its card to open its window. Ctrl+1–Ctrl+0 open accounts too.
+- **Running accounts** stay in their current windows. Open them yourself from the taskbar or the Claude tray icon.
 - **Create**: click + New instance at the top right. The launcher creates the next free account, up to 10. Then sign in yourself in the Claude window that opens.
 - **Recent**: Recent sessions in the sidebar lists recently changed sessions from every account, and each row can sync to another account.
 

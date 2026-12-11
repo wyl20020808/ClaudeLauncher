@@ -82,7 +82,7 @@ public static class LauncherTests {
         try {
             System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
             Environment.SetEnvironmentVariable("LOCALAPPDATA",root);
-            var ui=new LauncherUI(new LauncherSettings { RestoreMinimized=true },Path.Combine(root,"settings.json"));
+            var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"settings.json"));
             typeof(LauncherUI).GetField("networkMonitor",flags).SetValue(ui,monitor);
             typeof(LauncherUI).GetField("executable",flags).SetValue(ui,executable);
             ui.HasData=n=>n<=3;
@@ -130,10 +130,7 @@ public static class LauncherTests {
             };
             ui.ScanProvider=()=>System.Threading.Tasks.Task.FromResult(read());
             ui.LaunchProvider=(n,path,risk,link,dispatch)=>{ if(dispatch!=null)dispatch();return start(n,"Master"); };
-            int focused=0;
             ui.WindowFor=pid=>new IntPtr(pid);
-            ui.FocusWindow=hwnd=>{ focused=hwnd.ToInt32();operations.Add("focus-"+snapshot.Single(r=>r.ProcessId==focused).Number);return true; };
-            ui.ForegroundProcess=()=>focused;
             var select=typeof(LauncherUI).GetMethod("Select",flags);
             Action<int,string> click=(n,entry)=>{
                 var task=(System.Threading.Tasks.Task)select.Invoke(ui,new object[]{n,null,entry});
@@ -158,10 +155,12 @@ public static class LauncherTests {
             ui.ScanProvider = provider;
             Check(refresh() && status.Text.Contains("账号 01 已打开"), "Recovered scan keeps confirmed window status");
             click(1,"tray");
+            ui.WindowFor=pid=>IntPtr.Zero; // Existing tray instance must never re-dispatch.
             click(2,"window");
+            ui.WindowFor=pid=>new IntPtr(pid);
             click(3,"tray");
             typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
-            Check(operations.SequenceEqual(new[]{"external-2","Master-1","focus-1","focus-2","Master-3"}),"Independent operation log across cold starts, repeat, preexisting account");
+            Check(operations.SequenceEqual(new[]{"external-2","Master-1","Master-3"}),"Independent operation log across cold starts, repeat, preexisting account");
             click(4,"window"); // The synthetic dialog declines creation.
             ui.HasData=n=>n<=6;
             ui.LaunchProvider=(n,path,risk,link,dispatch)=>{ dispatch();throw new IOException("fixture"); };
@@ -181,6 +180,25 @@ public static class LauncherTests {
             };
             click(6,"tray");
             for(int i=0;i<2;i++)typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            var lastErrors=(Dictionary<int,string>)typeof(LauncherUI).GetField("errors",flags).GetValue(ui);
+            var uses=(Dictionary<int,DateTime>)typeof(LauncherUI).GetField("accountLastUsed",flags).GetValue(ui);
+            Check(uses.ContainsKey(1) && uses.ContainsKey(3) && !uses.ContainsKey(2) && !uses.ContainsKey(6),"Only verified cold windows change recent use");
+            Check(lastErrors.ContainsKey(6) && lastErrors[6].Contains("未能核实"),"A competing same-slot PID is never reported as the opened window");
+            var waiting=(Dictionary<int,DateTime>)typeof(LauncherUI).GetField("pending",flags).GetValue(ui);
+            waiting[1]=DateTime.UtcNow.AddMinutes(-4);
+            typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            Check(!waiting.ContainsKey(1) && lastErrors.ContainsKey(1) && lastErrors[1].Contains("未能核实"),"Late window cannot turn an expired request into success");
+            var before=operations.ToArray();
+            for(int i=0;i<2;i++) typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{new List<Instance>{read().Single(x=>x.Number==1)}});
+            Check(operations.SequenceEqual(before),"When other accounts disappear, refresh never starts another account");
+            typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            LauncherUI.RequireCurrentConfirmation(false,true,TimeSpan.Zero);
+            foreach(var gate in new[]{Tuple.Create(true,true,0),Tuple.Create(false,false,0),Tuple.Create(false,true,35)})
+                try { LauncherUI.RequireCurrentConfirmation(gate.Item1,gate.Item2,TimeSpan.FromSeconds(gate.Item3));Check(false,"Expired or cancelled consent must block dispatch"); }
+                catch(OperationCanceledException){Check(true,"Closed, missing or expired confirmation never authorizes dispatch");}
+            var opts=LauncherSettings.FromValues(new Dictionary<string,object>{{"globalHotkeys",true},{"restoreMinimized",true}});
+            Check(!opts.ExportJson().Contains("globalHotkeys") && !opts.ExportJson().Contains("restoreMinimized"),"Obsolete window settings are ignored even when previously enabled");
+            try {Core.EnsureColdStart(2,read());Check(false,"Running account must block dispatch");} catch(InvalidOperationException){Check(true,"Final cold-start guard rejects a running target");}
             monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.StatusChange,DateTimeOffset.UtcNow);
             monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.Suspend,DateTimeOffset.UtcNow);
             monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.Resume,DateTimeOffset.UtcNow);
@@ -197,8 +215,8 @@ public static class LauncherTests {
             Check(attempts[1].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 操作失败"}),"The repeat click during an incomplete scan never dispatches a request");
             attempts.RemoveAt(1);
             foreach(int i in new[]{0,3})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","启动调用已返回","已核实由 Master 启动"}),"One verified cold creation in each new slot");
-            foreach(int i in new[]{1,2})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起激活请求","通过 Master 激活已有实例"}),"Activations never claim a second creation");
-            Check((string)attempts[1].Last()["entryPoint"]=="tray" && (int)attempts[2].Last()["rootPid"]==external.ProcessId,"Entry point and real external PID");
+            foreach(int i in new[]{1,2})Check(attempts[i].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 操作取消"}),"Running accounts receive no activation or launch");
+            Check((string)attempts[1].Last()["entryPoint"]=="tray" && !attempts[2].Last().ContainsKey("rootPid"),"Read-only click has no target operation");
             Check(attempts[4].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 操作取消"}),"Cancellation before dispatch");
             Check(attempts[5].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","Master 操作失败"}),"Failed dispatch has no returned or created stage");
             Check(attempts[6].Select(c=>(string)c["kind"]).SequenceEqual(new[]{"通过 Master 点击账号","Master 发起启动请求","启动调用已返回","Master 操作结果未核实"}),"Forwarding child and competing external root remain distinct");
@@ -475,7 +493,7 @@ public static class LauncherTests {
             Check(pageRoot.ActualWidth == 1080, "Page layout failed");
         }
         var buttons = Children(ui.Snapshot(0, state)).OfType<Button>().ToArray();
-        Check(buttons.Single(b => AutomationProperties.GetAutomationId(b) == "Profile1").ToolTip as string == "打开", "Running card should offer Open");
+        Check(buttons.Single(b => AutomationProperties.GetAutomationId(b) == "Profile1").ToolTip as string == "查看状态", "Running card must only show status");
         var wholeCard = buttons.Single(b => AutomationProperties.GetAutomationId(b) == "Profile1");
         Check(wholeCard.Width == 784 && wholeCard.Height == 124 && wholeCard.Content is Canvas, "Primary action fills the card");
         Check(Children((DependencyObject)wholeCard.Content).OfType<TextBlock>().Any(t => t.Text == "weekly"), "Usage region is inside the card action");
@@ -528,7 +546,7 @@ public static class LauncherTests {
             bool rejected = false; try { current.Import(System.Text.Encoding.UTF8.GetBytes(bad)); } catch { rejected = true; } Check(rejected, "Invalid envelope rejected");
         }
         bool oversized = false; try { current.Import(new byte[65537]); } catch { oversized = true; } Check(oversized, "Import 64KB bound");
-        Check(new LauncherSettings().UsageAlert == 80 && !new LauncherSettings().GlobalHotkeys, "Feature defaults");
+        Check(new LauncherSettings().UsageAlert == 80, "Feature defaults");
         string root = Path.Combine(Path.GetTempPath(), "launcher-handoff-test-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
         try {
             string preferences = Path.Combine(root, "settings.json");

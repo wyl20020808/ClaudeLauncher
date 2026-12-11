@@ -47,6 +47,9 @@ foreach ($name in @('src/SessionSync.cs', 'src/Organization.cs', 'src/SupportRep
     $hit = Select-String -LiteralPath (Join-Path $projectRoot $name) -Pattern 'System\.Net|WebRequest|HttpClient|WebClient|Socket|Process\.Start|ProcessStartInfo' | Select-Object -First 1
     if ($hit) { throw ('Network or process API in ' + $name + ':' + $hit.LineNumber) }
 }
+# 已发布的 Windows 主程序不应含控制外部窗口、关闭客户端或注册账号热键的入口。
+$windowControl = Select-String -Path (Join-Path $projectRoot 'src/*.cs') -Pattern '\b(SetForegroundWindow|ShowWindow(?:Async)?|SwitchToThisWindow|BringWindowToTop|CloseMainWindow|RegisterHotKey|UnregisterHotKey)\s*\(' | Select-Object -First 1
+if ($windowControl) { throw ('Unexpected window control in ' + $windowControl.Path + ':' + $windowControl.LineNumber) }
 $output = Join-Path $bin 'ClaudeLauncher.exe'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-observer.ps1') -OutputDirectory $bin -Test
 if ($LASTEXITCODE -ne 0) { throw 'Observer build failed.' }
