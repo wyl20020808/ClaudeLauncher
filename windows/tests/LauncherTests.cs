@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Automation;
@@ -84,9 +85,13 @@ public static class LauncherTests {
             Environment.SetEnvironmentVariable("LOCALAPPDATA",root);
             var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"settings.json"));
             typeof(LauncherUI).GetField("networkMonitor",flags).SetValue(ui,monitor);
-            typeof(LauncherUI).GetField("executable",flags).SetValue(ui,executable);
             ui.HasData=n=>n<=3;
             ui.ValidateStorage=n=>System.Threading.Tasks.Task.FromResult(0);
+            ui.AskOverride=(title,message,buttons,cancel,defaultChoice)=>{
+                Check(cancel == defaultChoice && buttons[cancel] == "取消" && title.Contains("01"), "Launch names target and defaults to cancel");
+                return defaultChoice;
+            };
+            Check(!ui.ConfirmLaunch(1,true,new List<string>()) && !ui.ConfirmLaunch(1,false,new List<string>()),"Enter alone never starts account 01");
             ui.AskOverride=(title,message,buttons,cancel,defaultChoice)=>Array.IndexOf(buttons,"仍然启动");
             Func<int,string,LaunchRecord> start=(n,origin)=>{
                 var info=Core.PrepareLaunch(n,executable,roaming);
@@ -105,6 +110,22 @@ public static class LauncherTests {
                 var recovered = Core.ParseProcess(row, roaming, local);
                 Check(recovered.Number == 2 && external.Matches(recovered) && recovered.Executable == executable,
                     "Missing WMI path recovered from the matching process handle");
+                string command = (string)row["CommandLine"];
+                row["CommandLine"] = "Claude.exe --reopened-after-update --example=private-value";
+                var reopened = Core.ParseProcess(row, roaming, local);
+                Check(reopened.Number == 1 && reopened.ImplicitDefault && reopened.ReopenedAfterUpdate,
+                    "Recognize update marker without inferring who launched a default profile");
+                row["CommandLine"] = command + " -- --reopened-after-update";
+                Check(!Core.ParseProcess(row, roaming, local).ReopenedAfterUpdate, "Positional text is not an update marker");
+                row["CommandLine"] = command;
+                row["ExecutablePath"] = Path.Combine(root, @"Other\Programs\Claude\Claude.exe");
+                try { Core.ParseProcess(row, roaming, local); Check(false,"Unverified install path must block scan"); }
+                catch (IncompleteProcessInfoException) { Check(true,"Lookalike directory cannot supply account identity or executable"); }
+                row["ExecutablePath"] = executable;
+                row["CreationDate"] = null;
+                try { Core.ParseProcess(row, roaming, local); Check(false,"Missing process creation date must block scan"); }
+                catch (IncompleteProcessInfoException) { Check(true,"Missing creation date cannot establish identity"); }
+                row["ExecutablePath"] = null;
                 row["CreationDate"] = System.Management.ManagementDateTimeConverter.ToDmtfDateTime(DateTime.Now.AddMinutes(-5));
                 int reads = 0;
                 try {
@@ -169,7 +190,7 @@ public static class LauncherTests {
             ui.LaunchProvider=(n,path,risk,link,dispatch)=>{
                 dispatch();
                 start(n,"racing-external");
-                var info=Core.PrepareLaunch(n,path,roaming);
+                var info=Core.PrepareLaunch(n,executable,roaming);
                 info.Arguments+=" --launcher-test-probe";info.CreateNoWindow=true;info.RedirectStandardOutput=true;
                 var requested=DateTime.UtcNow;
                 using(var forwarder=System.Diagnostics.Process.Start(info)){
@@ -191,6 +212,10 @@ public static class LauncherTests {
             var before=operations.ToArray();
             for(int i=0;i<2;i++) typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{new List<Instance>{read().Single(x=>x.Number==1)}});
             Check(operations.SequenceEqual(before),"When other accounts disappear, refresh never starts another account");
+            var log = LauncherUI.LogText((List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui));
+            Check(log.Contains("账号 02 本轮未见原进程 PID " + external.ProcessId) && log.Contains("账号 03 本轮未见原进程 PID ") &&
+                log.Contains("账号 01 扫描发现 PID ") && log.Contains("未指定账号目录") && log.Contains("账号 01 启动调用返回 PID "),
+                "Export distinguishes disappearance, observed default process and Master launch receipt");
             typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
             LauncherUI.RequireCurrentConfirmation(false,true,TimeSpan.Zero);
             foreach(var gate in new[]{Tuple.Create(true,true,0),Tuple.Create(false,false,0),Tuple.Create(false,true,35)})
@@ -198,7 +223,7 @@ public static class LauncherTests {
                 catch(OperationCanceledException){Check(true,"Closed, missing or expired confirmation never authorizes dispatch");}
             var opts=LauncherSettings.FromValues(new Dictionary<string,object>{{"globalHotkeys",true},{"restoreMinimized",true}});
             Check(!opts.ExportJson().Contains("globalHotkeys") && !opts.ExportJson().Contains("restoreMinimized"),"Obsolete window settings are ignored even when previously enabled");
-            try {Core.EnsureColdStart(2,read());Check(false,"Running account must block dispatch");} catch(InvalidOperationException){Check(true,"Final cold-start guard rejects a running target");}
+            try {Core.EnsureColdStart(2,read(),read());Check(false,"Running account must block dispatch");} catch(InvalidOperationException){Check(true,"Final cold-start guard rejects a running target");}
             monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.StatusChange,DateTimeOffset.UtcNow);
             monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.Suspend,DateTimeOffset.UtcNow);
             monitor.PowerEvent(monitor.LaunchSession,Microsoft.Win32.PowerModes.Resume,DateTimeOffset.UtcNow);
@@ -438,6 +463,23 @@ public static class LauncherTests {
         try { Core.NumberFromCommand(null, root); } catch (InvalidOperationException) { rejected=true; }
         Check(rejected, "Unreadable process must fail closed");
         string local = @"C:\Users\Other 用户\AppData\Local";
+        foreach (string malformed in new[] { "  ", "\"\"", "unreadable", "\"Claude.exe --user-data-dir=C:\\x", "--user-data-dir=C:\\x", "Claude.exe --type renderer",
+            "Claude.exe --type=", "Claude.exe --USER-DATA-DIR=C:\\x", "Claude.exe /user-data-dir=C:\\x",
+            "Claude.exe -user-data-dir=C:\\x", "Claude.exe -- --user-data-dir=C:\\x", "Claude.exe --user-data-dir=C:\\x --User-Data-Dir=C:\\y" }) {
+            try { Core.NumberFromCommand(malformed,root,local); Check(false,"Ambiguous command was accepted: "+malformed); }
+            catch (IncompleteProcessInfoException) { Check(true,"Ambiguous argument does not default to 01"); }
+        }
+        Check(Core.NumberFromCommand("Claude.exe --user-data-dir=\"" + root + @"\tmp\..\Claude-Second" + "\"",root,local)==2,
+            "Normalized profile directory remains assigned to 02");
+        Check(Core.NumberFromCommand("Claude.exe --other-switch",root,local)==1,"Normal default profile stays visible");
+        Check(Core.NumberFromCommand("claude-desktop.exe --user-data-dir=\"" + Core.Folder(3,root) + "\"",root,local)==3,"Packaged execution alias keeps its profile");
+        var pair = new[] { new Instance {Number=2,ProcessId=202,Started=DateTime.UtcNow}, new Instance {Number=3,ProcessId=303,Started=DateTime.UtcNow} };
+        Core.EnsureColdStart(1,pair,pair.Reverse());
+        foreach (var changed in new[] { new Instance[0], new[] {pair[0]}, new[] {pair[0],new Instance {Number=3,ProcessId=303,Started=pair[1].Started.AddSeconds(1)}} }) {
+            bool stopped=false;
+            try { Core.EnsureColdStart(1,pair,changed); } catch(InvalidOperationException) { stopped=true; }
+            Check(stopped,"Exit or same-PID replacement invalidates account 01 confirmation");
+        }
         for (int n = 1; n <= 10; n++) {
             foreach (string directory in ProfileDeletion.Candidates(n, root, local)) {
                 Check(Core.NumberFromCommand("Claude.exe --user-data-dir=\"" + directory + "\"", root, local) == n, "Real/virtual directory mapped incorrectly");
@@ -450,17 +492,20 @@ public static class LauncherTests {
         foreach (string path in installations.Where(p => !p.EndsWith("claude-desktop.exe"))) Check(Core.IsDesktop(path), "Discovered install cannot be recognized on restart");
         Check(Core.IsDesktop(@"C:\Users\Customer\AppData\Local\AnthropicClaude\app-1.2.3\Claude.exe"), "Versioned installation not recognized");
         SelfTest.Run();
+        TestSharedClaudeReads();
         DeletionTests.Run(Check);
         TestLaunches();
         UpdateTests.Run(Check);
         using (var watch = new ProcessWatch()) {
             var info = new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "--exit-test-probe") { UseShellExecute=false, CreateNoWindow=true };
             using (var child = System.Diagnostics.Process.Start(info)) {
-                watch.Refresh(new[] { new Instance { Number=10, ProcessId=child.Id } });
+                var birth=child.StartTime.ToUniversalTime();
+                watch.Refresh(new[] { new Instance { Number=1, ProcessId=child.Id, Started=birth.AddSeconds(-1) },
+                    new Instance { Number=10, ProcessId=child.Id, Started=birth } });
                 Check(child.WaitForExit(5000), "Exit probe did not finish");
                 bool recorded=false;
                 for(int attempt=0;attempt<40;attempt++) {
-                    try { recorded=File.ReadLines(Diagnostics.CurrentFile).Any(line=>line.Contains("account_process_exit") && line.Contains("pid="+child.Id+";") && line.Contains("exitCode=17")); } catch(IOException) { }
+                    try { recorded=File.ReadLines(Diagnostics.CurrentFile).Any(line=>line.Contains("account_process_exit") && line.Contains("slot=10; pid="+child.Id+"; started="+birth.ToString("o")) && line.Contains("exitCode=17")); } catch(IOException) { }
                     if(recorded) break;
                     System.Threading.Thread.Sleep(50);
                 }
@@ -673,6 +718,32 @@ public static class LauncherTests {
         Check(!LauncherSettings.Load(settingsFile).AllowUpdates, "Updates must be off again");
         string diagnostics = ui.DiagnosticsText();
         Check(diagnostics.Contains(Updates.DisplayVersion) && diagnostics.Contains("GitHub updates disabled") && !diagnostics.Contains(":\\"), "Diagnostics must contain only version, OS and network switch");
+    }
+    static void TestSharedClaudeReads() {
+        string root = Directory.CreateDirectory(Path.Combine(KnownFolderPaths.FixtureRoot, "shared-read")).FullName;
+        string name = Path.Combine(root, ".claude.json"), sessions = Path.Combine(root, "sessions");
+        File.WriteAllText(name, "{\"oauthAccount\":{\"displayName\":\"Example\"}}");
+        var acl = new DirectorySecurity();
+        acl.SetAccessRuleProtection(true, false);
+        acl.AddAccessRule(new FileSystemAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,
+            FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None, AccessControlType.Allow));
+        Directory.CreateDirectory(sessions, acl);
+        string org = Directory.CreateDirectory(Path.Combine(sessions, Guid.NewGuid().ToString(), Guid.NewGuid().ToString())).FullName;
+        string record = Path.Combine(org, "local_" + Guid.NewGuid() + ".json");
+        File.WriteAllText(record, new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(
+            new { sessionId = "local_test", cwd = root, originCwd = "" }));
+        // Windows 双向核对共享模式。先持有写入与替换权限，再调用真实读路径，避免靠计时制造竞态。
+        Func<string, FileStream> writer = file => new FileStream(file, FileMode.Open, FileSystemRights.Write | FileSystemRights.Delete,
+            FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.None);
+        using (writer(name)) using (writer(record)) {
+            Check(CodeUserName.Read(name) == "Example", "Display name read shares write and delete access");
+            var found = Projects.Discover(new[] { sessions });
+            Check(found.Rejected == 0 && found.Paths.SequenceEqual(new[] { root }), "Project discovery shares write and delete access");
+            bool blocked = false;
+            try { using (LocalFiles.OpenRead(name, 1024)) { } } catch (IOException) { blocked = true; }
+            Check(blocked, "Default manager file sharing remains restrictive");
+        }
     }
     // SPEC 账号与日志交互：搜索、状态筛选、别名、可见选择（01、02 为合成运行中进程；其余是否显示取决于本机已有目录，不作断言）。
     static void TestAccountsPage(LauncherUI ui, string settingsFile, List<Instance> state) {

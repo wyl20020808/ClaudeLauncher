@@ -175,7 +175,8 @@ namespace ClaudeLauncher {
                 var owner = (System.Security.Principal.SecurityIdentifier)File.GetAccessControl(path, System.Security.AccessControl.AccessControlSections.Owner).GetOwner(typeof(System.Security.Principal.SecurityIdentifier));
                 if (!Storage.OwnedByMe(owner)) return null;
                 string valid;
-                using(var guard=new LocalFiles(Path.GetDirectoryName(path),false)) using(var stream=LocalFiles.OpenRead(path,SizeLimit)) valid=AccountNames.Validate(DisplayNameReader.Read(stream));
+                // Claude 可能同时保存或替换显示名文件，读取期间仍共享读、写和删除。
+                using(var guard=new LocalFiles(Path.GetDirectoryName(path),false)) using(var stream=LocalFiles.OpenRead(path,SizeLimit,7)) valid=AccountNames.Validate(DisplayNameReader.Read(stream));
                 return String.IsNullOrEmpty(valid) ? null : valid;
             } catch (Exception) { return null; }
         }

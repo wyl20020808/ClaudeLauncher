@@ -291,12 +291,11 @@ internal static partial class PackagedMasterChecks {
             };
             var external=launch(2,"external-");
             var rows=scan();
-            Set(ui,"executable",image);
             Set(ui,"HasData",(Func<int,bool>)(n=>n<=(startupReport?4:2)));
             Set(ui,"ValidateStorage",(Func<int,Task>)(n=>Task.FromResult(0)));
             Set(ui,"AskOverride",(Func<string,string,string[],int,int,int>)((title,msg,buttons,c,d)=>Array.IndexOf(buttons,"仍然启动")));
             Set(ui,"ScanProvider",(Func<Task<List<Instance>>>)(()=>Task.FromResult(scan())));
-            Set(ui,"LaunchProvider",(Func<int,string,bool,string,Action,LaunchRecord>)((n,path,risk,link,dispatch)=>{dispatch();return launch(n,"manual-");}));
+            Set(ui,"LaunchProvider",(Func<int,List<Instance>,bool,string,Action,LaunchRecord>)((n,confirmed,risk,link,dispatch)=>{dispatch();return launch(n,"manual-");}));
             Set(ui,"WindowFor",(Func<int,IntPtr>)(id=>new IntPtr(id)));
             // 旧发布包的激活路径只能打到测试替身，保留历史包回归能力。
             bool legacyFocus=ui.GetType().GetField("FocusWindow",member)!=null;

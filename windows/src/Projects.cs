@@ -99,9 +99,8 @@ namespace ClaudeLauncher {
                                 string name=Path.GetFileName(file); if(!name.StartsWith("local_")||!name.EndsWith(".json")||!Guid.TryParse(name.Substring(6,name.Length-11),out id)) continue;
                                 result.Records++;
                                 try {
-                                    LocalFiles.Validate(file,Int64.MaxValue);
-                                    // Buffer size 1: stop before any session body is read.
-                                    using(var stream=LocalFiles.OpenRead(file,Int64.MaxValue)) {
+                                    // OpenRead 在同一句柄上校验文件，允许 Claude 同时写入、替换会话记录。
+                                    using(var stream=LocalFiles.OpenRead(file,Int64.MaxValue,7)) {
                                         string path=ValidatePath(ReadPrefix(stream));
                                         if(SensitiveRoot(path)||Inside(path,Path.GetTempPath())) { result.Rejected++; continue; }
                                         if(!result.Paths.Contains(path,StringComparer.OrdinalIgnoreCase)) result.Paths.Add(path);

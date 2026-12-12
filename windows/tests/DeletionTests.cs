@@ -25,6 +25,11 @@ public static class DeletionTests {
             check(!ProfileDeletion.BlocksDeletion(3, "Claude.exe --user-data-dir=\"" + neighbour + "\"", candidates), "Other account must not block");
             check(ProfileDeletion.BlocksDeletion(1, "Claude.exe", ProfileDeletion.Candidates(1, roaming, local)), "Default main process must block");
             check(ProfileDeletion.BlocksDeletion(3, "Claude.exe --type=utility", candidates), "Unassignable helper must block deletion");
+            check(ProfileDeletion.BlocksDeletion(3, "Claude.exe --user-data-dir=\"" + neighbour + @"\..\Claude-Profile-03" + "\"", candidates), "Equivalent directory must block deletion");
+            bool blocked=false;
+            try { ProfileDeletion.BlocksDeletion(3, "Claude.exe --USER-DATA-DIR=\"" + first + "\"", candidates); }
+            catch (IncompleteProcessInfoException) { blocked=true; }
+            check(blocked, "Unknown directory spelling cannot bypass deletion guard");
             check(!DeletionJournal.IsPending(3, local), "Fresh profile has stale deletion marker");
             DeletionJournal.Begin(3, local);
             check(DeletionJournal.IsPending(3, local), "Pending deletion must survive a new state read");

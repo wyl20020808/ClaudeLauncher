@@ -7,21 +7,23 @@ using System.Web.Script.Serialization;
 
 namespace ClaudeLauncher {
     public sealed class ProcessWatch : IDisposable {
-        readonly System.Collections.Generic.Dictionary<int, Process> processes = new System.Collections.Generic.Dictionary<int, Process>();
+        readonly System.Collections.Generic.Dictionary<string, Process> processes = new System.Collections.Generic.Dictionary<string, Process>();
         public void Refresh(System.Collections.Generic.IEnumerable<Instance> latest) {
-            var rows = latest.ToArray();
-            foreach (int id in processes.Keys.Where(id => !rows.Any(row => row.ProcessId == id)).ToArray()) { processes[id].Dispose(); processes.Remove(id); }
-            foreach (var row in rows.Where(row => !processes.ContainsKey(row.ProcessId))) {
+            var rows = latest.Where(x => x.Started != DateTime.MinValue).ToArray();
+            foreach (string key in processes.Keys.Where(key => !rows.Any(row => row.Identity == key)).ToArray()) { processes[key].Dispose(); processes.Remove(key); }
+            foreach (var row in rows.Where(row => !processes.ContainsKey(row.Identity))) {
                 Process process = null;
                 try {
                     int slot = row.Number, id = row.ProcessId;
                     process = Process.GetProcessById(id);
+                    if (process.StartTime.ToUniversalTime().Ticks / 10 != row.Started.ToUniversalTime().Ticks / 10) { process.Dispose(); continue; }
+                    string started = row.Started.ToString("o");
                     var observed = process;
                     process.Exited += delegate {
-                        try { Diagnostics.Write("account_process_exit", "slot=" + slot + "; pid=" + id + "; exitCode=" + observed.ExitCode + "; exitCode 不单独证明退出原因"); }
+                        try { Diagnostics.Write("account_process_exit", "slot=" + slot + "; pid=" + id + "; started=" + started + "; exitCode=" + observed.ExitCode + "; exitCode 不单独证明退出原因"); }
                         catch (Exception error) { Diagnostics.Error("process_exit_read_error", error); }
                     };
-                    process.EnableRaisingEvents = true; processes.Add(id, process);
+                    process.EnableRaisingEvents = true; processes.Add(row.Identity, process);
                 } catch { if (process != null) process.Dispose(); }
             }
         }

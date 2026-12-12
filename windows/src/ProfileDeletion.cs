@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 
 namespace ClaudeLauncher {
     public static class ProfileDeletion {
@@ -56,14 +55,10 @@ namespace ClaudeLauncher {
             return all.Where(Exists).ToArray();
         }
         public static bool BlocksDeletion(int number, string command, string[] candidates) {
-            if (String.IsNullOrEmpty(command)) throw new IOException("无法读取 Claude 进程信息，已停止删除。");
-            Match match = Regex.Match(command, "(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|(\\S+))");
-            if (!match.Success) {
-                if (command.Contains("--user-data-dir")) throw new IOException("无法识别 Claude 目录参数，已停止删除。");
-                // 无目录参数的辅助进程无法安全归属，宁可阻止删除。
-                return number == 1 || Regex.IsMatch(command, @"(?:^|\s)--type=");
-            }
-            string directory = (match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value).Replace('/', '\\').TrimEnd('\\');
+            bool helper;
+            string directory = Core.ProfileArgument(Core.SplitCommand(command), out helper);
+            // 无目录参数的辅助进程无法安全归属，宁可阻止删除。
+            if (directory == null) return number == 1 || helper;
             return candidates.Contains(directory, StringComparer.OrdinalIgnoreCase);
         }
         public static void EnsureStopped(int number) {

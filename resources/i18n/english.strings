@@ -1027,6 +1027,11 @@
 "未能核实本次启动的窗口。请从任务栏或 Claude 托盘图标查看。" = "Could not verify the window for this launch. Check the taskbar or the Claude tray icon.";
 "账号 %@：未能核实本次启动的窗口。请从任务栏或 Claude 托盘图标查看。" = "Could not verify the window for account %@. Check the taskbar or the Claude tray icon.";
 "目标账号已在运行，本次未启动。" = "The account is already running. No launch was requested.";
+"启动账号 %@？已检测到代理" = "Start account %@? Proxy detected";
+"未找到 Claude 桌面版。请先安装，再重新点击账号。" = "Claude Desktop was not found. Install it, then click the account again.";
+"启动账号 %@？未检测到可用代理" = "Start account %@? No available proxy detected";
+"Claude 进程已变化，本次未启动。请重新核对账号。" = "Claude processes have changed. Check the account again. No launch was requested.";
 "启动账号与查看状态" = "Start an account or check its status";
 "点击卡片可查看运行状态。未运行的账号需确认后启动；已运行的账号请从任务栏或 Claude 托盘图标打开。" = "Click a card to check its status. Confirm to start a stopped account. Use the taskbar or the Claude tray icon to open a running account.";
 "本次启动确认已失效。请在需要时重新点击。" = "This launch confirmation has expired. Click again when you want to start the account.";
+"用量提醒状态保存失败，请查看启动器日志。" = "Could not save usage alert status. See the launcher log.";

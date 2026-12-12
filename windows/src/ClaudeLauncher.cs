@@ -25,7 +25,8 @@ namespace ClaudeLauncher {
         public int Number, ProcessId;
         public string Executable;
         public DateTime Started;
-        internal bool KnownDesktop;
+        internal string Identity { get { return Number + ":" + ProcessId + "@" + Started.ToString("o"); } }
+        internal bool KnownDesktop, ImplicitDefault, ReopenedAfterUpdate;
         internal List<MonitorChild> MonitorChildren;
         internal bool ChildScanComplete;
     }
@@ -78,6 +79,7 @@ namespace ClaudeLauncher {
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string line, out int count);
         [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
         public static string[] SplitCommand(string command) {
+            if (String.IsNullOrWhiteSpace(command)) throw new IncompleteProcessInfoException();
             int count;
             IntPtr argv = CommandLineToArgvW(command, out count);
             if (argv == IntPtr.Zero) throw new InvalidOperationException("无法解析 Claude 启动参数，已停止操作。");
@@ -89,20 +91,39 @@ namespace ClaudeLauncher {
         }
         // 返回 1～10；0 表示辅助进程或未管理目录。重复、缺值、相对路径一律拒绝。
         public static int NumberFromCommand(string command, string root, string local) {
-            if (String.IsNullOrEmpty(command)) throw new IncompleteProcessInfoException();
-            string[] args = SplitCommand(command);
-            if (args.Skip(1).Any(a => a.StartsWith("--type=", StringComparison.Ordinal))) return 0;
-            string directory = null; int found = 0;
+            bool helper;
+            string directory = ProfileArgument(SplitCommand(command), out helper);
+            return helper ? 0 : NumberFromDirectory(directory, root, local);
+        }
+        // 主进程识别与删除保护必须对同一条命令行作出相同判断。无法解释的参数不能回退到 01。
+        internal static string ProfileArgument(string[] args, out bool helper) {
+            // 缺失程序名或引号吞掉后续参数时，不能把整行当成无目录的启动。
+            if (args.Length == 0 || !Regex.IsMatch(args[0], @"\A(?![-/])(?:.*[\\/])?claude(?:-desktop)?(?:\.exe)?\z",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                throw new IncompleteProcessInfoException();
+            helper = false;
+            bool positional = false;
+            string directory = null;
             for (int i = 1; i < args.Length; i++) {
-                if (args[i].StartsWith("--user-data-dir=", StringComparison.Ordinal)) directory = args[i].Substring("--user-data-dir=".Length);
-                else if (args[i] == "--user-data-dir") directory = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal) ? args[++i] : "";
-                else continue;
-                found++;
+                string arg = args[i];
+                if (arg == "--") { positional = true; continue; }
+                if (!Regex.IsMatch(arg, @"^(?:--?|/)(?:user-data-dir|type)(?:$|[=:\s])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) continue;
+                if (positional) throw new IncompleteProcessInfoException();
+                if (!helper && arg.StartsWith("--type=", StringComparison.Ordinal) && !String.IsNullOrWhiteSpace(arg.Substring("--type=".Length))) {
+                    helper = true;
+                    continue;
+                }
+                if (directory != null) throw new IncompleteProcessInfoException();
+                if (arg.StartsWith("--user-data-dir=", StringComparison.Ordinal)) directory = arg.Substring("--user-data-dir=".Length);
+                else if (arg == "--user-data-dir" && i + 1 < args.Length) directory = args[++i];
+                else throw new IncompleteProcessInfoException();
+                if (!Regex.IsMatch(directory, @"^[A-Za-z]:[\\/]"))
+                    throw new InvalidOperationException("无法识别 Claude 的账号目录参数，已停止操作。");
             }
-            if (found == 0) return 1;
-            if (found > 1 || !Regex.IsMatch(directory, @"^[A-Za-z]:[\\/]"))
-                throw new InvalidOperationException("无法识别 Claude 的账号目录参数，已停止操作。");
-            directory = directory.Replace('/', '\\').TrimEnd('\\');
+            return directory == null ? null : Path.GetFullPath(directory).TrimEnd('\\');
+        }
+        static int NumberFromDirectory(string directory, string root, string local) {
+            if (directory == null) return 1;
             for (int i = 1; i <= 10; i++)
                 if (ProfileDeletion.Candidates(i, root, local).Contains(directory, StringComparer.OrdinalIgnoreCase)) return i;
             return 0;
@@ -186,9 +207,12 @@ namespace ClaudeLauncher {
                 path = Native.ReadProcessImage(Convert.ToInt32(row["ProcessId"]), ManagementDateTimeConverter.ToDateTime(birth).ToUniversalTime());
             }
             if (!IsDesktop(path)) return null;
-            string command = row["CommandLine"] as string;
-            if (command != null && IsHelper(command)) {
-                if(children!=null && IsInstalledDesktop(path,local)) {
+            bool helper;
+            string[] args = SplitCommand(row["CommandLine"] as string);
+            string directory = ProfileArgument(args, out helper);
+            bool installed = IsInstalledDesktop(path, local);
+            if (helper) {
+                if(children!=null && installed) {
                     try {
                         string born=row["CreationDate"] as string;
                         if(children.Count>=256 || born==null || row["ParentProcessId"]==null)partial=true;
@@ -200,11 +224,12 @@ namespace ClaudeLauncher {
                 }
                 return null;
             }
-            int number = NumberFromCommand(command, roaming, local);
+            int number = NumberFromDirectory(directory, roaming, local);
             string created = row["CreationDate"] as string;
+            if (!installed || String.IsNullOrEmpty(created)) throw new IncompleteProcessInfoException();
             return new Instance { Number=number, ProcessId=Convert.ToInt32(row["ProcessId"]), Executable=path,
-                KnownDesktop=IsInstalledDesktop(path,local),
-                Started=created==null ? DateTime.MinValue : ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime() };
+                ImplicitDefault=directory==null, ReopenedAfterUpdate=args.Skip(1).TakeWhile(x=>x!="--").Contains("--reopened-after-update"),
+                KnownDesktop=installed, Started=ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime() };
         }
         // Narrow the observer's source set to known install locations. An arbitrary Programs\Claude suffix is insufficient.
         internal static bool IsInstalledDesktop(string path,string local) {
@@ -218,8 +243,8 @@ namespace ClaudeLauncher {
                 if(String.Equals(path,Path.Combine(folder,"Claude.exe"),comparison))return true;
             return Regex.IsMatch(path,@"^[A-Z]:\\(?:Program Files\\)?WindowsApps\\Claude_[^\\]+__pzs8sxrjxfjjc\\app\\Claude\.exe$",RegexOptions.IgnoreCase);
         }
-        public static bool IsHelper(string command) {
-            return SplitCommand(command).Skip(1).Any(a => a.StartsWith("--type=", StringComparison.Ordinal));
+        internal static string ProcessState(IEnumerable<Instance> rows) {
+            return String.Join(",", rows.OrderBy(x => x.Number).ThenBy(x => x.ProcessId).Select(x => x.Identity));
         }
         public static bool Running(int number, IEnumerable<Instance> running) { return running.Any(x => x.Number == number); }
         // 界面只显示本机已有账号：目录存在、运行中或正在启动/检查。
@@ -261,7 +286,7 @@ namespace ClaudeLauncher {
             return null;
         }
         public static string FindExecutable(List<Instance> running) {
-            string existing = running.Select(x => x.Executable).FirstOrDefault(File.Exists);
+            string existing = running.Where(x => x.KnownDesktop).Select(x => x.Executable).FirstOrDefault(File.Exists);
             if (existing != null) return existing;
             string local = KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData);
             foreach (string path in InstallationCandidates(local, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86))) {
@@ -280,28 +305,27 @@ namespace ClaudeLauncher {
                     if (File.Exists(path)) return path;
                 }
             }
-            throw new InvalidOperationException("未找到 Claude 桌面版。请先安装，再点击右上角刷新。");
+            throw new InvalidOperationException("未找到 Claude 桌面版。请先安装，再重新点击账号。");
         }
         public static bool HasData(int number) {
             return ProfileDeletion.Candidates(number, Root, ProfileDeletion.Local).Any(Directory.Exists);
         }
-        // 递归存储检查已在后台完成；这里只复查目录链与顶层存储项（含新建的 ClaudeCodeConfig），返回启动的 PID。
-        public static int Launch(int number, string executable, bool riskAccepted) { return Launch(number, executable, riskAccepted, null); }
-        // link：官方 claude://code/new 预填链接（SPEC 同步会话 · 侧栏分组），作为参数交给该账号；账号已运行时由 Claude 单实例锁转交给它。只预填，不发送。
-        public static int Launch(int number, string executable, bool riskAccepted, string link) {
-            return LaunchWithReceipt(number, executable, riskAccepted, link).ProcessId;
-        }
-        internal static LaunchRecord LaunchWithReceipt(int number, string executable, bool riskAccepted, string link, Action dispatch = null) {
+        // 查找安装位置（可能调用 PowerShell）只发生在用户确认后的手动启动中。
+        internal static LaunchRecord LaunchWithReceipt(int number, List<Instance> confirmed, bool riskAccepted, string link, Action validate, Action dispatch) {
+            string executable = FindExecutable(confirmed);
             if (DeletionJournal.IsPending(number, ProfileDeletion.Local)) throw new IOException("该账号删除未完成，请先重试删除。");
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
+            validate();
             var info = PrepareLaunch(number, executable, Root, link);
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
-            // 存储复核可能耗时；发送启动请求前再次确认目标仍已退出。
-            EnsureColdStart(number, Scan());
-            Diagnostics.Write("account_launch", "slot=" + number + "; claude=" + executable + (link == null ? "" : "; link=code/new"));
-            if (dispatch != null) dispatch();
+            EnsureColdStart(number, confirmed, Scan());
+            dispatch();
             DateTime requested = DateTime.UtcNow;
-            using (var child = Process.Start(info)) return LaunchRecord.FromChild(child, requested);
+            using (var child = Process.Start(info)) {
+                var receipt = LaunchRecord.FromChild(child, requested);
+                Diagnostics.Write("account_launch", "slot=" + number + "; pid=" + receipt.ProcessId + "; started=" + receipt.Started.ToString("o"));
+                return receipt;
+            }
         }
         // 用户本次已接受隔离风险时，复核不再中止启动；路径不是文件夹仍然中止。
         internal static void Recheck(int number, string roaming, string local, bool riskAccepted) {
@@ -329,8 +353,10 @@ namespace ClaudeLauncher {
             } else info.EnvironmentVariables.Remove("CLAUDE_CONFIG_DIR"); // 01 用官方默认，不继承启动器自身的变量。
             return info;
         }
-        internal static void EnsureColdStart(int number, IEnumerable<Instance> snapshot) {
+        internal static void EnsureColdStart(int number, IEnumerable<Instance> confirmed, IEnumerable<Instance> snapshot) {
             if (Running(number, snapshot)) throw new InvalidOperationException("目标账号已在运行，本次未启动。");
+            if (ProcessState(confirmed) != ProcessState(snapshot))
+                throw new InvalidOperationException("Claude 进程已变化，本次未启动。请重新核对账号。");
         }
         public static bool NeedsLaunch(int number, IEnumerable<Instance> running) {
             Folder(number, Root);

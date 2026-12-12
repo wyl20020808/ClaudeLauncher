@@ -16,13 +16,118 @@ internal static class SyncTests {
         var frame=new DispatcherFrame(); var timer=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(5) }; DateTime end=DateTime.UtcNow.AddSeconds(5);
         timer.Tick+=delegate { if(task.IsCompleted||DateTime.UtcNow>end) frame.Continue=false; }; timer.Start(); Dispatcher.PushFrame(frame); timer.Stop(); Check(task.IsCompleted,"asynchronous callback completed"); task.GetAwaiter().GetResult();
     }
+    static void LaunchRaceChecks(string root,BindingFlags flags) {
+        var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"cold-start.json"));
+        var pair=new List<Instance> { new Instance {Number=2,ProcessId=202},new Instance {Number=3,ProcessId=303} };
+        var rows=pair;
+        int requests=0, confirmations=0;
+        ui.HasData=n=>n<=3;
+        ui.ValidateStorage=n=>Task.FromResult(0);
+        ui.ScanProvider=()=>Task.FromResult(rows.ToList());
+        ui.LaunchProvider=(n,confirmed,risk,link,send)=>{send(); requests++;return new LaunchRecord {ProcessId=404};};
+        var select=typeof(LauncherUI).GetMethod("Select",flags);
+        var scan=typeof(LauncherUI).GetMethod("ScanNow",flags);
+        Action click=()=>Pump((Task)select.Invoke(ui,new object[]{1,null,"window"}));
+        Action change=()=>rows=new List<Instance>();
+        ui.AskOverride=(title,detail,buttons,cancel,standard)=>{
+            if (!buttons.Contains("仍然启动")) return cancel;
+            confirmations++; change(); return Array.IndexOf(buttons,"仍然启动");
+        };
+        click();
+        Check(confirmations==1 && requests==0,"02 and 03 disappeared during confirmation, no delayed 01 launch");
+        rows=pair;
+        change=()=>{rows=new List<Instance>();Pump((Task)scan.Invoke(ui,null));rows=pair;};
+        click();
+        Check(confirmations==2 && requests==0,"Intermediate disappearance cannot be erased by recovery");
+        change=()=>{
+            var read=ui.ScanProvider;
+            ui.ScanProvider=()=>{throw new IncompleteProcessInfoException();};
+            Pump((Task)scan.Invoke(ui,null));
+            ui.ScanProvider=read;
+        };
+        click();
+        Check(confirmations==3 && requests==0,"Failed scan during confirmation invalidates it despite recovery");
+        change=()=>rows=pair.AsEnumerable().Reverse().ToList();
+        click();
+        Check(confirmations==4 && requests==1,"Reordered stable processes allow exactly one explicit launch");
+        rows=new List<Instance> { new Instance { Number=1,ProcessId=404,ImplicitDefault=true,ReopenedAfterUpdate=true } };
+        Pump((Task)scan.Invoke(ui,null));
+        Pump((Task)scan.Invoke(ui,null));
+        var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);
+        Check(logs.Count(x=>x.Text.Contains("带更新后重开标记"))==1 && requests==1,"Update marker is recorded once and never starts a process");
+    }
+    static void HiddenWindowChecks(string root, BindingFlags flags) {
+        string dir=Directory.CreateDirectory(Path.Combine(root,"hidden")).FullName;
+        var ui=new LauncherUI(new LauncherSettings { ShowUsage=false, LocalNotifications=false },Path.Combine(dir,"settings.json"));
+        var select=typeof(LauncherUI).GetMethod("Select",flags);
+        Func<string,Task> click=entry=>(Task)select.Invoke(ui,new object[]{2,null,entry});
+        int prompts=0, launches=0, checksStarted=0;
+        ui.HasData=n=>n<=3;
+        ui.AskOverride=(title,detail,buttons,cancel,standard)=>{prompts++;return Array.IndexOf(buttons,"仍然启动");};
+        ui.LaunchProvider=(n,confirmed,risk,link,send)=>{send();launches++;return new LaunchRecord {ProcessId=404};};
+        ui.ScanProvider=()=>Task.FromResult(new List<Instance>());
+        string state=(string)typeof(LauncherUI).GetField("usagePath",flags).GetValue(ui)+".usageAlertState";
+        Directory.CreateDirectory(state);
+        Check(!ui.ObserveUsageAlert(2,new UsageMetric {Percent=100}) && prompts==0,"Failed reminder save never opens a modal dialog");
+        var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);
+        Check(logs.Any(x=>x.Text.Contains("用量提醒状态保存失败")),"Reminder failure remains visible in launcher logs");
+
+        var wait=new TaskCompletionSource<int>();
+        ui.ValidateStorage=n=>wait.Task;
+        var opening=click("window");
+        ui.CancelPendingOpens();
+        wait.SetException(new IOException("late validation"));
+        Pump(opening);
+        Check(prompts==0 && launches==0,"Late storage result cannot display a topmost warning after hiding");
+        wait=new TaskCompletionSource<int>();
+        ui.ValidateStorage=n=>++checksStarted==2 ? wait.Task : Task.FromResult(0);
+        opening=click("window");
+        Check(prompts==1 && checksStarted==2,"Confirmed and still checking");
+        ui.CancelPendingOpens();
+        wait.SetResult(0);
+        Pump(opening);
+        Check(launches==0 && prompts==1,"Hiding revokes a previous confirmation");
+        var normal=ui.LaunchProvider;
+        var arrived=new TaskCompletionSource<int>();
+        using(var proceed=new System.Threading.ManualResetEventSlim(false)) {
+            ui.LaunchProvider=(n,confirmed,risk,link,send)=>{
+                arrived.SetResult(0);
+                if(!proceed.Wait(5000)) throw new TimeoutException();
+                return normal(n,confirmed,risk,link,send);
+            };
+            opening=click("window");
+            Pump(arrived.Task);
+            ui.CancelPendingOpens();
+            proceed.Set();
+            Pump(opening);
+        }
+        Check(launches==0 && prompts==2,"Final dispatch gate rejects a dismissed request");
+        ui.LaunchProvider=normal;
+        Pump(click("tray"));
+        Check(launches==1 && prompts==3,"A fresh explicit tray request has its own confirmation");
+
+        string warning=null;
+        ui.AskOverride=(title,detail,buttons,cancel,standard)=>{warning=title;return cancel;};
+        ui.ScanProvider=()=>Task.FromResult(new List<Instance>{new Instance{Number=3,ProcessId=303}});
+        var sync=typeof(LauncherUI).GetMethod("SyncSelected",flags);
+        var task=(Task<bool>)sync.Invoke(ui,new object[]{new List<SyncSessionRow>(),3});
+        Pump(task);
+        Check(!task.Result && warning=="目标账号正在运行","Recheck target after picking sessions, before resolving profile or organization");
+        warning=null;
+        var scan=new TaskCompletionSource<List<Instance>>();
+        ui.ScanProvider=()=>scan.Task;
+        task=(Task<bool>)sync.Invoke(ui,new object[]{new List<SyncSessionRow>(),3});
+        ui.CancelPendingOpens();
+        scan.SetResult(new List<Instance>{new Instance{Number=3,ProcessId=303}});
+        Pump(task);
+        Check(!task.Result && warning==null,"Dismissing the launcher while rechecking stops sync without an alert");
+    }
     // 1.7.18：隔离检查未通过改为警告。用合成校验结果和替身启动，不碰真实账号。
     static void StorageRiskChecks(string root,BindingFlags flags) {
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"risk-settings.json"));
         ui.ScanProvider=()=>Task.FromResult(new List<Instance>());
         typeof(LauncherUI).GetField("healthy",flags).SetValue(ui,true);
-        typeof(LauncherUI).GetField("executable",flags).SetValue(ui,Assembly.GetExecutingAssembly().Location);
         var open=typeof(LauncherUI).GetMethod("CheckAndOpen",flags);
         var errors=(Dictionary<int,string>)typeof(LauncherUI).GetField("errors",flags).GetValue(ui);
         Exception failure=new IOException("存储项含链接或重定向，已停止：fixture");int validations=0;
@@ -220,7 +325,6 @@ internal static class SyncTests {
             Check((bool)typeof(LauncherUI).GetField("updating",flags).GetValue(ui),"retry retains operation state");
             ui.FinishUpdateTask(generationB,progressB,"fixture");Check(progressB.Finished,"current update completes");
             var first=new TaskCompletionSource<List<Instance>>();var second=new TaskCompletionSource<List<Instance>>();int calls=0;ui.ScanProvider=()=>++calls==1?first.Task:second.Task;
-            typeof(LauncherUI).GetField("executable",flags).SetValue(ui,Assembly.GetExecutingAssembly().Location);
             var scan=typeof(LauncherUI).GetMethod("ScanNow",flags);var a=(Task<bool>)scan.Invoke(ui,null);var b=(Task<bool>)scan.Invoke(ui,null);
             second.SetResult(new List<Instance>());Pump(b); first.SetException(new IOException("stale failure"));Pump(a);Check(b.Result&&a.Result,"old caller adopts the new scan instead of failing");
             var third=new TaskCompletionSource<List<Instance>>();var fourth=new TaskCompletionSource<List<Instance>>();calls=0;ui.ScanProvider=()=>++calls==1?third.Task:fourth.Task;
@@ -234,6 +338,8 @@ internal static class SyncTests {
             var duplicate=(Task)open.Invoke(ui,new object[]{2,0,false,null,null});Check(duplicate.IsCompleted&&validations==1,"duplicate account operation rejected");
             typeof(LauncherUI).GetField("closed",flags).SetValue(ui,true);finalScan.SetResult(new List<Instance>());Pump(operation);Check(!checking.Contains(2),"account occupation released in finally");
             StorageRiskChecks(root,flags);
+            LaunchRaceChecks(root,flags);
+            HiddenWindowChecks(root,flags);
             LinkTargetChecks();
             RecentPageChecks(root,flags);
             // MSIX 版 Claude 的会话目录带应用能力标识：不算其他用户，能被扫描；真正的其他用户可写仍拒绝。
