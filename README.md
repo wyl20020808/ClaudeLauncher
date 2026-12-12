@@ -9,7 +9,9 @@
 
 关心启动时的美国代理时，在网络记录中填写 `US=实际节点名`、选择 Clash 日志并先开始记录。默认预览按整台电脑列出 Claude 冷启动时的代理监听状态、首批连接决策和缺失证据。独立末跳记录可另外核对指定的美国出口 IP。[设置和报告读法](docs/CLAUDE-MASTER.md)
 
-每个账号使用独立数据目录，由用户手动启动或切换。在 **系统设置 → 启动行为** 可开启「打开 Claude Master 时自动记录」。从 **日志记录 → 网络记录…** 选择账号和时段，报告开头显示看见几次运行、几次能核实由 Master 创建、几次有采样缺口。按创建时间可定位单次运行、核对 Clash 证据并导出当前预览。收到平台停用通知时，也可以标记收到时间。网络记录从 Windows 1.9.9、macOS 1.8.8 起提供。macOS 版已在 Apple M4 上用合成桌面实例核对。[macOS 验收范围与实际导出](docs/ACCEPTANCE-macos-claude-master-1.9.9-baseline.md) [使用方法与证据判读](docs/CLAUDE-MASTER.md)
+每个账号使用独立数据目录。多个已登录的账号可以同时工作。在 **系统设置 → 启动行为** 可开启「打开 Claude Master 时自动记录」。从 **日志记录 → 网络记录…** 选择账号和时段，报告开头显示看见几次运行、几次能核实由 Master 创建、几次有采样缺口。按创建时间可定位单次运行、核对 Clash 证据并导出当前预览。收到平台停用通知时，也可以标记收到时间。网络记录从 Windows 1.9.9、macOS 1.8.8 起提供。macOS 版已在 Apple M4 上用合成桌面实例核对。[macOS 验收范围与实际导出](docs/ACCEPTANCE-macos-claude-master-1.9.9-baseline.md) [使用方法与证据判读](docs/CLAUDE-MASTER.md)
+
+> **macOS 1.9.2（构建 43，2026-12-12）** 启动前须确认账号，已运行的实例只显示状态。新建和已有账号均可选择登录保护。用量读取只使用已有辅助功能控件。[M1～M8 隔离验收与未验证项](docs/ACCEPTANCE-macos-login-2026-12-12.md)
 
 > 非官方工具，与 Anthropic 无关联。所有管理功能只在本机执行，不向 Claude／Anthropic 发送任何请求。
 
@@ -32,26 +34,26 @@
 
 | 模块 | 说明 |
 |------|------|
-| 实例管理 | 最多 10 个账号卡片（01～10），点整张卡片启动或打开；macOS 按 PID 激活窗口；Windows 2.0.2 起已运行的账号只显示状态，关闭窗口请在 Claude 内操作。删除已退出账号需确认并移到回收站或废纸篓。 |
+| 实例管理 | 最多 10 个账号（01～10）。点未运行的卡片，核对编号并确认启动。从 Windows 2.0.2 和 macOS 1.9.2 起，运行中的账号只显示状态。删除已退出账号需确认并移到回收站或废纸篓。 |
 | 本地用量 | 读取官方 Claude Code 界面上已有的五小时／每周限额控件，卡片上以圆环和本地倒计时显示。 |
-| 最近会话 | 各账号最近修改的会话排在一起，每行两次点击即可进入同步预览；只在打开页面或刷新时读取，不保存。 |
-| 项目管理 | 统一的项目目录清单，可识别并导入各账号本机记录过的目录，选择账号后打开。 |
+| 最近会话 | 公共清单项目下的未归档会话按时间排序。主动进入、刷新或从本页完成同步时读取列表，只保存在内存中。 |
+| 项目管理 | 各账号共用项目目录清单。可识别并导入本机目录，手动复制路径或选择未运行的账号并确认启动。 |
 | 同步会话 | 把一个账号的本地会话清理后放到另一个账号继续工作，不带账号信息，只在本机读写，第一条消息由你发送（不限 Claude 版本，写入前检查目标记录格式） |
 | 日志记录 | 启动器自身日志持久保存，按时间／实例／级别筛选、搜索、分页、导出。 |
 | 系统设置 | 关闭行为、菜单栏、启动页、刷新频率、插画、通知、日志上限、登录启动（开关）、界面语言（简体中文／English，macOS）、手动更新。 |
-| 软件更新 | 默认关闭；开启后仅从本项目 GitHub Releases 检查，下载后验签再安装。 |
+| 软件更新 | 默认关闭。开启后每次启动 Master 时检查一次，也可手动检查。只使用本项目 GitHub Releases，下载后验签再安装，仅替换 Master。 |
 
 ## 安装
 
 ### macOS
 
-1. 从 [Releases](https://github.com/wyl20020808/ClaudeLauncher/releases/latest) 下载 `ClaudeLauncher-<版本>.dmg`。
+1. 从 [Releases](https://github.com/wyl20020808/ClaudeLauncher/releases/latest) 下载 `ClaudeLauncher-1.9.2.dmg`。
 2. 打开 DMG，把「Claude 启动器」拖到「应用程序」。
 3. 首次打开若提示无法验证开发者：在 Finder 中右键应用选「打开」，或到「系统设置 → 隐私与安全性」点「仍要打开」。
 
-要求：macOS 12 及以上，Apple 芯片或 Intel（通用二进制），本机已安装官方 Claude 桌面版。恢复最小化窗口和读取本地用量需要你在「隐私与安全性 → 辅助功能」中自行允许本应用，程序不会自动修改权限。
+支持 macOS 12 及以上的 Apple 芯片和 Intel Mac（通用二进制），本机需已安装官方 Claude 桌面版。读取本地用量需要在「隐私与安全性 → 辅助功能」中自行允许本应用，程序不会自动修改权限。
 
-> 应用使用固定的自签名证书签名，未经 Apple 公证。证书不变时，更新后辅助功能授权会保留。
+> 应用使用固定的自签名证书签名，未经 Apple 公证。辅助功能授权由 macOS 管理，签名身份改变时可能需要重新授权。
 
 ### Windows
 
@@ -59,10 +61,11 @@ Windows 版为独立的原生实现（C# / WPF），安装包 `ClaudeLauncherSet
 
 ## 使用
 
-- **启动账号**：在实例管理页点卡片上的「启动」，Windows 已运行的账号只显示状态，请从任务栏或 Claude 托盘打开。Windows 2.0.3 起，确认期间账号进程变化或状态不明时会取消启动。macOS 的「打开」会切换到对应窗口；「+ 新建实例」创建第一个未使用的编号。
-- **登录新账号**：在账号「···」菜单进入「登录 / 重新登录保护」，其他 Claude 正常退出后登录，核对身份后结束保护。
-- **查看用量**：在实例管理页聚焦或点击时读取一次；你在 Claude 中手动展开 Code 用量弹窗时，也会为该账号记录一次。卡片显示的时间是本机观察时间，不是服务器实时额度。
-- **项目**：「项目管理 → 添加目录」或「识别并导入」，点「打开」选择账号后，在 Claude 中选择复制好的文件夹。
+- 点未运行的账号卡片，或用「+ 新建实例」选择第一个空闲编号。核对编号后确认启动，默认取消。Windows 2.0.3 和 macOS 1.9.2 遇到进程变化或扫描中断会取消尚未发出的请求。恢复后请重新选择。
+- 已登录的账号可以并行使用。请从 Dock、任务栏或 Claude 自己的窗口切换、恢复和退出。收起或退出 Master 不会关闭 Claude。
+- **macOS 登录保护可选。** 新建时选择保护，已有账号用「··· → 登录 / 重新登录保护」。其他实例仍在工作时可稍后再登录。若要进入保护，请保存工作并自行正常退出其他实例。进入保护不会启动账号，如有需要请再点目标卡片并确认。保护期间仅目标账号可启动，项目打开、交接及会话同步暂停。发现冲突请暂停登录。完成登录并核对身份，或取消浏览器登录后，手动结束保护。保护只约束 Master，无法指定浏览器回调落在哪个窗口。
+- 聚焦或点击实例管理页时尝试读取一次本地用量。手动展开官方 Code 用量弹窗且收到有效通知时，也会为该账号尝试读取一次。登录保护期间隐藏用量。观察值和倒计时不能代表服务器实时额度。
+- 在「项目管理」中添加目录或识别并导入。选择未运行的目标并确认启动后，在 Claude 中选择该文件夹。目标已在运行时可以单独复制路径。
 
 完整说明见 [使用说明](docs/使用说明.txt)。
 
@@ -70,7 +73,8 @@ Windows 版为独立的原生实现（C# / WPF），安装包 `ClaudeLauncherSet
 
 - 设置、账号、项目、日志和用量功能只读写本机数据，不向 Claude、Anthropic 或其遥测／登录服务发送请求，也不通过 CLI、浏览器或代理间接触发查询。
 - 不读取、复制或打印登录凭据。用量归属只对 Cookies 中的非登录字段 `lastActiveOrg` 计算本地指纹，不解密，不访问钥匙串。唯一例外：会话同步的目标账号有多套账号／组织目录时，点击同步后解密这一个字段以确定写入目录，可能弹出钥匙串提示。
-- 用量只读取官方界面已显示的控件：不轮询、不代点、不打开弹窗。必要时会开启对应官方进程的本机辅助功能树（`AXManualAccessibility`），使第二个及以后的进程可读。
+- macOS 用量只复制官方界面已提供的辅助功能属性，不轮询、不代点、不打开弹窗。未公开相应控件的实例可能读不到新用量。
+- macOS 启动确认只查看本机代理配置、主网络接口和常见代理软件。不探测端口，不显示代理或 PAC 地址，不能据此判断实际出口。
 - 问题诊断的“提交到 GitHub”只是用浏览器打开本项目的新建问题页（报告已预填），由你自己检查和提交；启动器不上传、不带令牌。
 - 唯一的联网功能是软件更新：默认关闭，固定只访问本项目 GitHub Releases，清单经 RSA-3072 签名校验。
 - 启动器数据保存在 `~/Library/Application Support/Claude Launcher`（项目清单、日志、运行锁），偏好与别名保存在本机用户偏好中。
@@ -91,22 +95,26 @@ Windows 版为独立的原生实现（C# / WPF），安装包 `ClaudeLauncherSet
 
 ## 开发
 
-需要 macOS、Xcode Command Line Tools，以及 `/Applications/Claude.app` 或 `~/Applications/Claude.app`。日常运行与构建不依赖 Python 或 Node.js。
+构建需要 macOS、Xcode Command Line Tools 和 Go（网络观察助手使用 Go 1.24～1.26）。日常运行与构建不依赖 Python 或 Node.js。冷启动只支持 `/Applications/Claude.app` 或 `~/Applications/Claude.app`。隔离自检使用合成数据，无需启动官方客户端。
 
 ```bash
 SIGN_IDENTITY="ClaudeLauncher Local Signing" /bin/zsh scripts/build.sh
 ```
 
-构建输出到 `build/Claude 启动器.app`，并自动运行内置自检。也可以单独运行：
+构建输出到 `build/Claude 启动器.app`，并自动运行内置自检。复测 macOS 登录及启动保护时，在已有本地工具链和固定签名证书的环境中运行以下两条命令。
 
 ```bash
-"build/Claude 启动器.app/Contents/MacOS/ClaudeLauncher" --self-test
+python3 scripts/check-macos-manual-open.py
+/bin/zsh scripts/test-macos-isolated.sh
 ```
 
 | 命令 | 用途 |
 |------|------|
 | `scripts/build.sh [输出目录]` | 构建通用二进制并运行 `--self-test` |
-| `ClaudeLauncher --ui-self-test <目录>` | 原生控件自检，并离屏渲染各页面截图（独立偏好、合成数据） |
+| `python3 scripts/check-macos-manual-open.py` | 检查启动入口和禁止的窗口操作，仅开发验证使用 Python |
+| `/bin/zsh scripts/test-macos-isolated.sh` | 核验隔离目录，在 `build/mac-login-qa` 独立构建、验签，运行内置自检、手动启动替身测试和离屏 UI 自检 |
+| `/bin/zsh scripts/test-macos-isolated.sh --manual-open-self-test` | 用上述已构建的测试包复测手动启动，替身不操作真实账号 |
+| `/bin/zsh scripts/test-macos-isolated.sh --ui-self-test` | 用同一测试包复测原生控件，离屏截图保存在 `build/mac-ui.*`。真实窗口和登录结果需要单独验证 |
 | `scripts/dmg.sh` | 生成拖拽安装的 `build/ClaudeLauncher-<版本>.dmg` |
 | `scripts/publish-macos.sh [--dry-run]` | 构建、签名清单并发布到 GitHub Releases |
 
@@ -121,7 +129,7 @@ src/
   Projects.h / .m         项目清单与路径校验
   ProjectImport.h / .m    本机目录识别与批量导入
   UsageInterface.h / .m   只读 Code 用量控件与账号归属校验
-  UsageHistory.h / .m     旧版历史实现留档，不参与编译
+  UsageHistory.h / .m     旧用量读取已停用，保留会话同步所需的组织目录匹配
 resources/                图标、界面插画、更新公钥与安装辅助脚本
 scripts/                  构建、打包、DMG 与发布脚本
 windows/                  Windows 原生实现

@@ -24,8 +24,10 @@ void SetSyncedSessionDate(NSString *configFolder, NSString *slug, NSString *sess
 // True once the account has its one account/organization folder; a session cannot be published before that.
 BOOL SyncTargetReady(NSString *profile);
 // Decides where a sync may write. With one folder, organization stays nil and readOrganization is not called (it may touch the
-// keychain). With several, the folder must match the target's current organization. Returns NO with failure when none qualifies.
-BOOL ResolveSyncTarget(NSString *profile, NSString *(^readOrganization)(NSString **failure), NSString **organization, NSString **failure);
+// keychain). With several, the folder must match the target's current organization. Keep the returned identity only for this preview.
+NSArray *ResolveSyncTarget(NSString *profile, NSString *(^readOrganization)(NSString **failure), NSString **organization, NSString **failure);
+// Reopen without accessing the keychain. Both the directory and its position under the target must still match.
+NSArray *SyncRecordIdentity(NSString *profile, NSString *organization);
 // 1 known, 0 unknown record format, -1 no single account/organization folder yet.
 NSInteger SyncTargetRecordFormat(NSString *profile);
 // A published copy's sidebar ID (its record's sessionId), looked up by cliSessionId; nil when not found.

@@ -77,6 +77,30 @@ void TestNetworkRecordingInputs(void) {
     for (id token in tokens) [center removeObserver:token];
     [center postNotificationName:NSWorkspaceDidWakeNotification object:nil];
     NSCAssert([stages isEqual:(@[@"suspend",@"resume"])],@"short sleep/wake pair only while subscribed");
+    // Use the real message encoder with an isolated pipe. No worker, system sampling or account files.
+    NetworkMonitor *monitor = [[NetworkMonitor alloc] initWithWindow:nil];
+    NSPipe *pipe = [NSPipe pipe];
+    monitor.input = pipe.fileHandleForWriting;
+    NSCAssert(![monitor beginLaunch:2 entry:@"window"],@"recording is opt-in");
+    monitor.recordingSession = @"first";
+    monitor.recording = YES;
+    NSDictionary *attempt = [monitor beginLaunch:2 entry:@"window"];
+    [monitor recordLaunch:attempt stage:@"request" identity:nil];
+    [monitor recordLaunch:attempt stage:@"returned_instance" identity:@{@"pid":@42,@"born":@123,@"image":@"private-fixture"}];
+    monitor.recordingSession = @"second";
+    [monitor recordLaunch:attempt stage:@"expired" identity:nil];
+    monitor.recording = NO;
+    [monitor.input closeFile];
+    NSData *bytes = [pipe.fileHandleForReading readDataToEndOfFile];
+    NSString *messages = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    NSArray *rows = [messages componentsSeparatedByString:@"\n"];
+    NSCAssert(rows.count == 4 && ![messages containsString:@"private-fixture"] && ![messages containsString:@"expired"],@"only three sanitized events for this recording");
+    for (NSUInteger i=0;i<3;i++) {
+        NSDictionary *item = [NSJSONSerialization JSONObjectWithData:[rows[i] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        NSCAssert([item[@"attempt"] isEqual:attempt[@"attempt"]] && [item[@"account"] isEqual:@2] &&
+            [item[@"stage"] isEqual:(@[@"click",@"request",@"returned_instance"][i])],@"one attempt, ordered events");
+    }
+    puts("PASS: M8 isolated recording pipe ignores late receipts from a previous session and excludes paths");
 }
 @implementation NetworkMonitor
 - (instancetype)initWithInstances:(NSArray<NSDictionary *> *(^)(void))instances onEvent:(void (^)(NSInteger,NSString *,BOOL))onEvent preferences:(NSUserDefaults *)preferences {

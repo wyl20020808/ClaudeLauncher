@@ -17,7 +17,7 @@ if [[ -z "$BUILD_SDK" ]]; then
         BUILD_SDK=$(xcrun --show-sdk-path)
     fi
 fi
-xcrun clang -isysroot "$BUILD_SDK" -arch arm64 -arch x86_64 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=12.0 -framework Cocoa -framework ApplicationServices -framework Security -framework ServiceManagement -framework SystemConfiguration -framework UniformTypeIdentifiers -framework Carbon -lsqlite3 src/main.m src/Projects.m src/ProjectImport.m src/SessionSync.m src/UsageInterface.m src/UsageHistory.m src/Settings.m src/ProxyCheck.m src/NetworkMonitor.m src/Handoff.m src/Localization.m src/ConfigSync.m src/SupportReport.m -o "$APP/Contents/MacOS/ClaudeLauncher"
+xcrun clang -isysroot "$BUILD_SDK" -arch arm64 -arch x86_64 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=12.0 -framework Cocoa -framework ApplicationServices -framework Security -framework ServiceManagement -framework SystemConfiguration -framework UniformTypeIdentifiers -lsqlite3 src/main.m src/Projects.m src/ProjectImport.m src/SessionSync.m src/UsageInterface.m src/UsageHistory.m src/Settings.m src/ProxyCheck.m src/NetworkMonitor.m src/Handoff.m src/Localization.m src/ConfigSync.m src/SupportReport.m -o "$APP/Contents/MacOS/ClaudeLauncher"
 /bin/zsh scripts/build-network-observer.sh "$APP"
 cp resources/icon/AppIcon.icns resources/icon/menubar.png resources/i18n/english.strings "$APP/Contents/Resources/"
 cp resources/tutorial/* resources/ui/background.webp resources/ui/sidebar.webp resources/ui/card-*-hd.png resources/update-helper.sh windows/assets/update-public-key.xml "$APP/Contents/Resources/"
@@ -32,8 +32,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Claude Master</string>
 <key>CFBundleDisplayName</key><string>Claude Master</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>42</string>
-<key>CFBundleShortVersionString</key><string>1.9.1</string>
+<key>CFBundleVersion</key><string>43</string>
+<key>CFBundleShortVersionString</key><string>1.9.2</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>

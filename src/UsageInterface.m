@@ -228,20 +228,12 @@ static BOOL UsageURL(NSString *value) {
 }
 @end
 
-static NSDictionary *ReadUsageInterfaceAttempt(pid_t pid, BOOL allowInitialization, NSTimeInterval deadline) {
+NSDictionary *ReadUsageInterface(pid_t pid) {
     if (pid <= 0) return @{@"status":@"进程待核对"};
     if (!AXIsProcessTrusted()) return @{@"status":@"需辅助功能权限"};
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app,0.1f); // Local IPC timeout only; does not set any attribute in Claude.
-    CFTypeRef manual = NULL;
-    AXError manualStatus = AXUIElementCopyAttributeValue(app,CFSTR("AXManualAccessibility"),&manual);
-    BOOL initialized = NO;
-    if (allowInitialization && manualStatus == kAXErrorSuccess && manual == kCFBooleanFalse) {
-        // Electron's documented local AX-tree switch, not a permission grant, click, navigation or usage refresh.
-        initialized = AXUIElementSetAttributeValue(app,CFSTR("AXManualAccessibility"),kCFBooleanTrue) == kAXErrorSuccess;
-    }
-    if (manual) CFRelease(manual);
-    UsageAXReader *reader = [UsageAXReader new]; reader.deadline = MIN(deadline,NSProcessInfo.processInfo.systemUptime+1.5);
+    UsageAXReader *reader = [UsageAXReader new]; reader.deadline = NSProcessInfo.processInfo.systemUptime+1.5;
     __weak UsageAXReader *weakReader = reader;
     NSMapTable *structure = [NSMapTable strongToStrongObjectsMapTable];
     reader.attribute = ^id(id node, NSString *key) {
@@ -269,13 +261,9 @@ static NSDictionary *ReadUsageInterfaceAttempt(pid_t pid, BOOL allowInitializati
     id windows = [reader read:(__bridge id)app key:@"AXWindows"];
     NSDictionary *result = [reader result:[windows isKindOfClass:NSArray.class] ? windows : @[]];
     reader.attribute = nil; CFRelease(app);
-    while (initialized && !result[@"fh"] && [result[@"status"] hasPrefix:@"未观察到 Code 用量"] && NSProcessInfo.processInfo.systemUptime+0.15 < deadline) {
-        // Initial tree construction is asynchronous; preparation stays inside this one bounded viewing action.
-        usleep(150000); result = ReadUsageInterfaceAttempt(pid,NO,deadline);
-    }
     return result;
 }
-NSDictionary *ReadUsageInterface(pid_t pid) { return ReadUsageInterfaceAttempt(pid,YES,NSProcessInfo.processInfo.systemUptime+2.5); }
+
 
 static BOOL UsagePopoverOpens(NSString *role, NSString *label, id expanded) {
     return [role isEqual:@"AXPopUpButton"] && ButtonMetric(label) && expanded == (__bridge id)kCFBooleanTrue;

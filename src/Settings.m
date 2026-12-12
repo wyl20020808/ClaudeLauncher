@@ -2,10 +2,10 @@
 
 NSDictionary *DefaultSettings(void) {
     return @{@"closeToBackground":@YES, @"showMenuBar":@YES, @"rememberPage":@NO,
-             @"startPage":@0, @"restoreMinimized":@YES, @"refreshInterval":@1,
+             @"startPage":@0, @"refreshInterval":@1,
              @"showArtwork":@YES, @"showUsageHistory":@YES, @"logLimit":@500,
              @"localNotifications":@YES, @"notificationSound":@NO, @"allowUpdates":@NO,
-             @"usageAlert":@80, @"globalHotkeys":@NO, @"autoNetworkRecording":@NO, @"theme":@1, @"language":@0};
+             @"usageAlert":@80, @"autoNetworkRecording":@NO, @"theme":@1, @"language":@0};
 }
 // Each valid item from input replaces the base value; invalid or unknown items keep the base value.
 static NSDictionary *MergedSettings(id input, NSDictionary *base) {
@@ -99,10 +99,11 @@ void TestSettings(void) {
     NSDictionary *changed = ValidatedSettings(@{@"showArtwork":@NO,@"refreshInterval":@5,@"startPage":@4});
     NSData *json = [NSJSONSerialization dataWithJSONObject:changed options:0 error:nil];
     NSCAssert([ValidatedSettings([NSJSONSerialization JSONObjectWithData:json options:0 error:nil]) isEqual:changed], @"preferences round trip");
-    NSDictionary *current = ValidatedSettings(@{@"showArtwork":@NO,@"theme":@2});
+    NSDictionary *current = ValidatedSettings(@{@"showArtwork":@NO,@"theme":@2,@"globalHotkeys":@YES,@"restoreMinimized":@YES});
+    NSCAssert(!current[@"globalHotkeys"] && !current[@"restoreMinimized"], @"legacy controls cannot return");
     NSData *file = [@"{\"version\":1,\"settings\":{\"usageAlert\":90,\"theme\":7,\"logLimit\":\"500\",\"unknown\":true,\"globalHotkeys\":true}}" dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *imported = ImportedSettings(file, current);
-    NSCAssert([imported[@"usageAlert"] isEqual:@90] && [imported[@"globalHotkeys"] isEqual:@YES] && [imported[@"theme"] isEqual:@2] && [imported[@"showArtwork"] isEqual:@NO] && !imported[@"unknown"], @"import keeps current values for invalid items");
+    NSCAssert([imported[@"usageAlert"] isEqual:@90] && !imported[@"globalHotkeys"] && !imported[@"restoreMinimized"] && [imported[@"theme"] isEqual:@2] && [imported[@"showArtwork"] isEqual:@NO] && !imported[@"unknown"], @"import keeps current values for invalid items");
     for (NSString *bad in @[@"{\"version\":2,\"settings\":{}}",@"{\"settings\":{}}",@"[]",@"{"]) NSCAssert(!ImportedSettings([bad dataUsingEncoding:NSUTF8StringEncoding], current), @"reject malformed import");
     NSCAssert(!ImportedSettings(nil, current) && !ImportedSettings([NSMutableData dataWithLength:65537], current), @"reject empty or oversized import");
     NSCAssert([ValidatedAccountName(@"  工作账号  ") isEqual:@"工作账号"] && !ValidatedAccountName(@"a\nb") && !ValidatedAccountName([@"长" stringByPaddingToLength:25 withString:@"长" startingAtIndex:0]), @"bounded local alias");

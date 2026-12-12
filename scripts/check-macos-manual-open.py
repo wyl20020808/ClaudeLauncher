@@ -1,54 +1,44 @@
-"""Host-side source contract check. Actual AppKit dispatch is checked by --self-test on Mac."""
-
+"""Guard OS call sites. The signed AppKit self-test also exercises the request flow."""
 from pathlib import Path
 import re
-import subprocess
-
 
 project = Path(__file__).resolve().parents[1]
-baseline = "97b539d5b264629b3c18b68bed9a8b4b932daa75"
-previous = subprocess.check_output(
-    ["git", "show", f"{baseline}:src/main.m"], cwd=project
-).decode("utf-8")
-source = (project / "src/main.m").read_text(encoding="utf-8")
+source = (project / "src/main.m").read_text()
+production = source[:source.index("static void TestLogStorage(")]
+settings = (project / "src/Settings.m").read_text().split("void TestSettings(")[0]
+files = [p for p in (project / "src").glob("*.m") if p.name != "main.m"]
+mac = production + "".join(p.read_text() for p in files)
+errors = []
 
 
-def configuration(text):
-    block = re.search(
-        r"NSWorkspaceOpenConfiguration \*config\s*=\s*\[NSWorkspaceOpenConfiguration configuration\];"
-        r'.*?unsetenv\("CLAUDE_CONFIG_DIR"\);',
-        text,
-        re.DOTALL,
-    )
-    assert block, "missing manual configuration"
-    # Keep whitespace inside string literals so directory and link values remain exact.
-    tokens = re.findall(r'"(?:\\.|[^"\\])*"|//[^\n]*|[^\s]', block[0])
-    return [token for token in tokens if not token.startswith("//")]
+def check(ok, message):
+    if not ok:
+        errors.append(message)
 
 
-def body(name):
-    start = source.index(name)
-    return source[start : source.index("\n}", start) + 2]
-
-
-assert configuration(source) == configuration(previous), "original launch inputs changed"
-assert "--claude-master-launch-id" not in source
-dispatch = body("static void SubmitManualLaunch(")
-assert dispatch.count("openApplicationAtURL:") == 1
-after_observation = dispatch[dispatch.index("[monitor recordLaunch:") :]
-assert dispatch.index(after_observation) > dispatch.index("unsetenv(")
-assert "if (" not in after_observation and "config." not in after_observation
-checked = body("- (void)openCheckedAccount:")
-assert checked.count("SubmitManualLaunch(") == 1
-assert re.search(r"if \(pids.count == 1\) \{ \[self activatePID:.*?; return; \}", checked)
-activation = body("- (void)activatePID:")
-assert activation.count("SubmitManualActivation(") == 1 and "SubmitManualLaunch(" not in activation
-dispatch = body("static BOOL SubmitManualActivation(")
-assert "openApplicationAtURL:" not in dispatch
-for call in (
-    "yieldActivationToApplication:app",
-    "activateFromApplication:NSRunningApplication.currentApplication options:NSApplicationActivateAllWindows",
-    "activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps",
-):
-    assert previous.count(call) == 1 and dispatch.count(call) == 1
-print(f"PASS: macOS launch inputs match {baseline[:7]}, cold-open and activation call sites checked")
+for word in ("SubmitManualActivation", "activatePID:", "closeAccount:", "RegisterEventHotKey",
+             "hotKeyPressed:", "offerUpdateQuitIfReady", "storageRiskAccepted", "AXUIElementPerformAction",
+             "AXUIElementSetAttributeValue", "yieldActivationToApplication:", "activateFromApplication:",
+             " unhide]", " forceTerminate]", " terminate]", "self.launchLink", "self.launchPrompt"):
+    check(word not in mac, "unexpected control or bypass: " + word)
+for word in ("globalHotkeys", "restoreMinimized"):
+    check(word not in production + settings, "obsolete preference: " + word)
+check(mac.count("openApplicationAtURL:") == 1 and production.count("SubmitManualLaunch(") == 2,
+      "only the validated manual request may submit once")
+check(all("other activateWithOptions" in line for line in mac.splitlines() if "activateWithOptions:" in line),
+      "activation is reserved for the other Master window")
+check("action:@selector(beginLogin:)" in production, "missing re-login protection")
+check("connect(" not in (project / "src/ProxyCheck.m").read_text(), "active probe")
+check("CFBundleURLTypes" not in (project / "scripts/build.sh").read_text(), "protocol handler")
+check("--claude-master-launch-id" not in mac, "unexpected launch argument")
+dispatch = re.search(r"static void SubmitManualLaunch\(.*?\n}", source, re.S)[0]
+for text in ("createsNewApplicationInstance=YES", "config.activates=NO", 'unsetenv("CLAUDE_CONFIG_DIR")', "--user-data-dir=",
+             "ProfilePath(account)", "CLAUDE_CONFIG_DIR", "arrayByAddingObject:link"):
+    check(text in dispatch, "missing launch input: " + text)
+check(dispatch.index("unsetenv(") < dispatch.index("[monitor recordLaunch:") < dispatch.index("[workspace openApplication"),
+      "observation cannot supply launch inputs")
+check(production.count("[self markUsed:") == 1 and "verifyPendingLaunches" in production,
+      "only a verified visible receipt may mark recent use")
+if errors:
+    raise SystemExit("\n".join(errors))
+print("PASS: passive macOS controls, manual cold dispatch only, no account shortcuts or URL handler")

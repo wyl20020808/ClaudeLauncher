@@ -818,6 +818,11 @@ void TestSessionSync(void) {
         NSString *current = records.lastPathComponent, *picked = nil, *problem = nil, *extra = NSUUID.UUID.UUIDString.lowercaseString;
         __block NSUInteger reads = 0; __block NSString *organization = current;
         NSString *(^reader)(NSString **) = ^NSString *(NSString **why) { reads++; if (!organization) *why = @"组织密钥不可用"; return organization; };
+        NSCAssert(!ResolveSyncTarget(profile,reader,&picked,&problem) && !reads,@"one organization plus an empty account never triggers a keychain read");
+        NSString *redirected = [second stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSCAssert(!symlink(records.fileSystemRepresentation,redirected.fileSystemRepresentation) &&
+            !ResolveSyncTarget(profile,reader,&picked,&problem) && !reads && !unlink(redirected.fileSystemRepresentation),@"a redirected organization never triggers a keychain read");
+        NSCAssert([fm createDirectoryAtPath:[second stringByAppendingPathComponent:NSUUID.UUID.UUIDString] withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil],@"second sign-in");
         NSCAssert(ResolveSyncTarget(profile,reader,&picked,&problem) && [picked isEqual:current] && reads == 1,@"current organization picks its folder");
         NSCAssert(!PublishSyncedSession(profile,picked,config,@"-new-project-slug",extra,clean[@"jsonl"],clean[@"record"],0,safe),@"publish into the picked folder");
         NSString *extraRecord = [records stringByAppendingPathComponent:[NSString stringWithFormat:@"local_%@.json",extra]], *extraFile = [targetFolder stringByAppendingPathComponent:[extra stringByAppendingString:@".jsonl"]];
@@ -836,6 +841,15 @@ void TestSessionSync(void) {
         reads = 0;
         NSCAssert(ResolveSyncTarget(profile,reader,&picked,&problem) && !picked && reads == 0,@"one folder never reads the organization");
         NSCAssert(!ResolveSyncTarget(home,reader,&picked,&problem) && reads == 0,@"no folder never reads the organization");
+        NSArray *preview = ResolveSyncTarget(profile,reader,&picked,&problem);
+        NSString *renamed = [records.stringByDeletingLastPathComponent stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSCAssert(preview && [fm moveItemAtPath:records toPath:renamed error:nil],@"move the selected organization after preview");
+        NSString *(^unchanged)(void) = ^NSString *{ return [preview isEqual:SyncRecordIdentity(profile,picked)] ? nil : @"changed"; };
+        NSCAssert(PublishSyncedSession(profile,picked,config,@"-new-project-slug",extra,clean[@"jsonl"],clean[@"record"],0,unchanged)
+            && ![fm fileExistsAtPath:extraFile] && ![fm fileExistsAtPath:[renamed stringByAppendingPathComponent:extraRecord.lastPathComponent]],@"renamed single organization cannot receive a stale preview");
+        NSCAssert([fm moveItemAtPath:renamed toPath:[root stringByAppendingPathComponent:@"old-records"] error:nil] &&
+            [fm createDirectoryAtPath:records withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil] && unchanged() && !reads,@"replaced folder at the same path invalidates preview without another organization read");
+        NSCAssert([fm removeItemAtPath:records error:nil] && [fm moveItemAtPath:[root stringByAppendingPathComponent:@"old-records"] toPath:records error:nil] && !unchanged(),@"fixture restored");
 
         // Replacing: same target ID, old version recoverable, target's own record fields kept, newer target refused.
         NSString *keep = NSUUID.UUID.UUIDString.lowercaseString, *keepFile = [folder stringByAppendingPathComponent:[keep stringByAppendingString:@".jsonl"]];

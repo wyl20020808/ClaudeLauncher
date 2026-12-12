@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
 
 // Caller validates the official main PID and profile before and after this read.
-// Initializes Electron's local AX tree when disabled, then copies existing quota attributes.
+// Copies existing quota attributes without changing the Electron accessibility tree.
 // Never grants permissions, activates, clicks or refreshes Claude.
 NSDictionary *ReadUsageInterface(pid_t pid);
 // Fingerprint only the non-login lastActiveOrg selector; no decryption, keychain or login rows.

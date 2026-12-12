@@ -111,6 +111,15 @@ BOOL ProjectNeedsManualImport(NSString *path, NSString *home) {
 }
 
 typedef struct { NSUInteger entries, records, matched, format, unreadable, rejected, missing, denied, protected, manual; BOOL limited; } ScanCounts;
+static BOOL SameImportSource(int directory, NSString *name, struct stat before) {
+    // The open descriptor still names the old file after Claude saves by atomic replacement.
+    struct stat after;
+    return fstatat(directory,name.fileSystemRepresentation,&after,AT_SYMLINK_NOFOLLOW) == 0 &&
+        after.st_dev == before.st_dev && after.st_ino == before.st_ino && after.st_nlink == 1 &&
+        after.st_uid == before.st_uid && after.st_mode == before.st_mode && after.st_size == before.st_size &&
+        after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec &&
+        after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec && after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec;
+}
 static void ScanLevel(int directory, NSUInteger level, NSInteger account, ProjectStore *validator, NSString *home,
                       NSMutableDictionary *candidates, ScanCounts *counts) {
     int copy = dup(directory);
@@ -134,13 +143,12 @@ static void ScanLevel(int directory, NSUInteger level, NSInteger account, Projec
         if (![name.pathExtension isEqual:@"json"] || !SessionName(name.stringByDeletingPathExtension)) continue;
         counts->records++;
         int file = openat(directory,name.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-        struct stat before, after;
+        struct stat before;
         if (file < 0 || fstat(file,&before) != 0 || !S_ISREG(before.st_mode) || before.st_uid != getuid() || before.st_nlink != 1 || (before.st_mode & 0022)) {
             if (file >= 0) close(file); counts->unreadable++; continue;
         }
         NSString *path = ReadPathPrefix(file,name.stringByDeletingPathExtension);
-        BOOL stable = fstat(file,&after) == 0 && before.st_size == after.st_size &&
-            before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec;
+        BOOL stable = SameImportSource(directory,name,before);
         close(file);
         if (!stable) { counts->unreadable++; continue; }
         if (!path) { counts->format++; continue; }
@@ -242,9 +250,12 @@ static int OrganizationDirectory(int root, NSString *organization, NSUInteger *t
         NSArray *organizations = account >= 0 ? RegistrationChildren(account) : nil;
         count += organizations.count;
         if (!organizations) failed = YES;
-        else if (organization && [organizations containsObject:organization]) {
-            if (found >= 0) failed = YES;
-            else if ((found = ChildDirectory(account,organization)) < 0) failed = YES;
+        for (NSString *candidate in organizations) {
+            int folder = ChildDirectory(account,candidate);
+            if (folder < 0) { failed = YES; break; }
+            if (![candidate isEqual:organization]) close(folder);
+            else if (found >= 0) { close(folder); failed = YES; break; }
+            else found = folder;
         }
         if (account >= 0) close(account);
         if (failed) break;
@@ -476,23 +487,36 @@ BOOL SyncTargetReady(NSString *profile) {
     if (records < 0) return NO;
     close(records); return YES;
 }
-BOOL ResolveSyncTarget(NSString *profile, NSString *(^readOrganization)(NSString **failure), NSString **organization, NSString **failure) {
+NSArray *SyncRecordIdentity(NSString *profile, NSString *organization) {
+    int records = RegistrationDirectory(profile,organization);
+    if (records < 0) return nil;
+    struct stat info; char path[MAXPATHLEN];
+    // A rename to another account/organization can keep the inode. Never log or persist this identity.
+    NSArray *identity = fstat(records,&info) == 0 && fcntl(records,F_GETPATH,path) == 0
+        ? @[@(info.st_dev),@(info.st_ino),@(info.st_birthtimespec.tv_sec),@(info.st_birthtimespec.tv_nsec),
+            [NSData dataWithBytes:path length:strlen(path)]] : nil;
+    close(records);
+    return identity;
+}
+NSArray *ResolveSyncTarget(NSString *profile, NSString *(^readOrganization)(NSString **failure), NSString **organization, NSString **failure) {
     *organization = nil;
-    if (SyncTargetReady(profile)) return YES;
+    NSArray *identity = SyncRecordIdentity(profile,nil);
+    if (identity) return identity;
     int fd = ProfileDirectory(profile), root = fd >= 0 ? ChildDirectory(fd,@"claude-code-sessions") : -1; NSUInteger total = 0;
     if (fd >= 0) close(fd);
     if (root >= 0) { OrganizationDirectory(root,nil,&total); close(root); }
     // Nothing to choose between: no reason to touch the keychain.
-    if (!total) { *failure = L(@"目标账号还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。"); return NO; }
+    if (!total) { *failure = L(@"目标账号还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。"); return nil; }
+    if (total == 1) { *failure = L(@"目标账号的记录目录已变化或不安全，未写入。请重新同步。"); return nil; }
     NSString *why = nil, *current = readOrganization(&why);
     if (!current) {
         *failure = [NSString stringWithFormat:L(@"目标账号有多套账号／组织记录，要读到它当前的组织才能确定写入位置，但这次没有读到（%@）。如果刚才拒绝了钥匙串提示，请重新打开启动器再试。"),L(why ?: @"组织记录不可读")];
-        return NO;
+        return nil;
     }
-    int records = RegistrationDirectory(profile,current);
-    if (records < 0) { *failure = L(@"目标账号当前的组织还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。"); return NO; }
-    close(records); *organization = current;
-    return YES;
+    identity = SyncRecordIdentity(profile,current);
+    if (!identity) { *failure = L(@"目标账号当前的组织还没有可用的本地记录目录。请先在该账号正常创建一次本地会话。"); return nil; }
+    *organization = current;
+    return identity;
 }
 NSInteger SyncTargetRecordFormat(NSString *profile) {
     int records = RegistrationDirectory(profile,nil);
@@ -605,6 +629,20 @@ void TestProjectImport(void) {
     NSArray *candidates = found[@"candidates"];
     NSCAssert(([found[@"created"] integerValue] == 3 && candidates.count == 1 && [candidates[0][@"accounts"] isEqual:@[@1,@2]]),@"all created accounts, no running process required, cross-account dedup");
     NSCAssert([found[@"summaries"] count] == 3,@"missing index reported separately");
+    // A writer can keep its exclusive advisory lock, write and replace a record during prefix discovery.
+    NSString *source = sources.firstObject;
+    int writer = open(source.fileSystemRepresentation,O_WRONLY|O_EXLOCK|O_NONBLOCK);
+    NSCAssert(writer >= 0 && [DiscoverProjects(@[profiles[0]],store,home)[@"candidates"] count] == 1,@"discovery takes no lock");
+    int reader = open(source.fileSystemRepresentation,O_RDONLY|O_NONBLOCK);
+    int parent = ProfileDirectory(source.stringByDeletingLastPathComponent);
+    struct stat before;
+    NSCAssert(reader >= 0 && parent >= 0 && fstat(reader,&before) == 0,@"simultaneous read");
+    NSCAssert(pwrite(writer," ",1,before.st_size) == 1 && !SameImportSource(parent,source.lastPathComponent,before),@"in-place write detected");
+    NSCAssert(fstat(reader,&before) == 0 && SameImportSource(parent,source.lastPathComponent,before),@"stable record");
+    NSCAssert([[prefix(project) stringByAppendingString:@"\"end\":true}"] writeToFile:source atomically:YES encoding:NSUTF8StringEncoding error:nil] &&
+              [ReadPathPrefix(reader,session) isEqual:project] && !SameImportSource(parent,source.lastPathComponent,before),@"replaced prefix discarded");
+    close(reader); close(parent); close(writer);
+    puts("PASS: M7 project import permits concurrent writes and atomic replacement, discards stale records");
     NSString *why = nil; NSUInteger skipped = 0;
     NSArray *rows = PrepareProjectImport(store,@[project,project,home,@"/",profiles[0],@"relative"],home,&skipped);
     NSCAssert(rows.count == 1 && skipped == 5 && [rows[0][@"lastAccount"] integerValue] == 0,@"path guards and no account binding");
