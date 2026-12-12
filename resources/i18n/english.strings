@@ -550,6 +550,12 @@
 "进入登录保护" = "Enter login protection";
 "状态已变化，未创建" = "Status changed; not created";
 "确认启动" = "Start";
+"缓存目录尚不存在" = "The cache directory does not exist yet";
+"缓存目录名称不常见" = "Unrecognized cache directory name";
+"缓存状态已变化，请重新选择账号。" = "The cache changed. Select the account again.";
+"%@\n\n无法完全核实缓存。继续启动可能导致缓存写入非预期位置或启动失败。不确定时请取消。本次选择不会保存。\n\n%@" = "%@\n\nThe cache could not be fully verified. Claude could write cache data to an unexpected location or fail to start. Cancel if unsure. This choice applies only once.\n\n%@";
+"继续启动" = "Continue Launch";
+"用户确认本次缓存风险并启动" = "User accepted the cache risk for this launch";
 "仍然启动" = "Start anyway";
 "账号 %02ld：已取消启动。" = "Account %02ld: launch cancelled.";
 "实例或保护状态已变化" = "Instance or protection status changed";

@@ -1,6 +1,6 @@
 # Claude Launcher Guide
 
-macOS 1.9.2 · Build 43 · December 12, 2026
+macOS 1.9.3 · Build 44 · December 12, 2026
 
 The launcher manages several Claude accounts on one Mac. This guide covers the four core things. Everything stays on your Mac, and nothing is sent to Claude.
 
@@ -9,6 +9,7 @@ The launcher manages several Claude accounts on one Mac. This guide covers the f
 ![Instances page: one card per account](guide-instances.en.jpg)
 
 - Click the card of an account that isn't running, or click + New instance for the next free number, up to 10. Check the number and local proxy settings, then confirm. Cancel is the default. The settings alone can't tell you whether your proxy works.
+- A verified private Cache.noindex folder next to Cache needs no extra approval. If the cache folder is missing or has an unusual name, review the location and risks before choosing Continue Launch for this attempt only. Cancel if unsure. Shared or cross-account caches stay blocked.
 - **Several signed-in accounts can run together.** Their cards show status only. Use the Dock or Claude itself to switch windows, restore them or quit. Quitting the launcher leaves Claude running.
 - Checks and confirmation must finish within 35 seconds of selecting an account. If processes change, checks fail or you hide the main window, the launcher discards unsent requests. After sending a request, it allows another 35 seconds to verify the window. If verification fails, check Claude yourself. The launcher won't retry.
 - The rings show 5-hour and weekly usage with a local reset countdown. When only weekly usage is available and there's no recent 5-hour reading, the 5-hour ring shows an estimate of 0%. Hover for details. If Claude doesn't expose the relevant accessibility controls, new readings may be unavailable.

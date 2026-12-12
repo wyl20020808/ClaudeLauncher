@@ -208,6 +208,7 @@ static NSDictionary<NSString *,NSNumber *> *FileHistoryLinkCounts(NSString *conf
 @interface ProfileCacheCheck : NSObject
 @property(copy) NSString *profile;
 @property NSMutableDictionary<NSString *,NSNumber *> *peerIDs;
+@property NSMutableDictionary *warnings; // Only a manual launch can collect warnings for a single confirmation.
 @property(copy) NSString *hint;
 - (NSString *)check:(NSString *)relative link:(const struct stat *)linkInfo;
 @end
@@ -256,12 +257,20 @@ static NSString *ValidateProfileRoot(NSString *path, NSString *expected) {
     }
     return CheckStorageNode(path,NO,nil,nil,nil);
 }
-// Match a direct mirror of the cache's parent under Library/Caches. Never resolve arbitrary link text.
-static NSString *AccountCacheDestination(NSString *profile, NSString *relative, NSString *raw) {
+// Build the path from the account and HTTP cache slot. Never follow arbitrary link text.
+static NSString *AccountCacheDestination(NSString *profile, NSString *relative, NSString *raw, BOOL *unusual) {
     NSString *support = profile.stringByDeletingLastPathComponent, *library = support.stringByDeletingLastPathComponent;
-    if (!raw.length || ![support.lastPathComponent isEqual:@"Application Support"] || ![library.lastPathComponent isEqual:@"Library"]) return nil;
-    NSString *mirror = [@"Caches" stringByAppendingPathComponent:profile.lastPathComponent];
+    if (!raw.length || !IsHTTPDiskCache(relative) || ![support.lastPathComponent isEqual:@"Application Support"] || ![library.lastPathComponent isEqual:@"Library"]) return nil;
     NSString *parent = relative.stringByDeletingLastPathComponent;
+    NSString *name = raw.lastPathComponent;
+    if ([name hasPrefix:@"Cache."] && [name rangeOfString:@"^Cache[.][A-Za-z0-9_-]+\\z" options:NSRegularExpressionSearch].location == 0) {
+        NSString *sibling = [[profile stringByAppendingPathComponent:parent] stringByAppendingPathComponent:name];
+        if ([raw isEqual:name] || [raw isEqual:[@"./" stringByAppendingString:name]] || [raw isEqual:sibling]) {
+            if (unusual) *unusual = ![name isEqual:@"Cache.noindex"];
+            return sibling;
+        }
+    }
+    NSString *mirror = [@"Caches" stringByAppendingPathComponent:profile.lastPathComponent];
     if (parent.length) mirror = [mirror stringByAppendingPathComponent:parent];
     NSString *up = parent.length ? @"../../../../" : @"../../";
     for (NSString *location in @[mirror, [mirror stringByAppendingPathComponent:@"Cache"]]) {
@@ -280,25 +289,34 @@ static BOOL IsDiscardedHTTPCache(NSString *raw) {
     struct stat device;
     return [raw isEqual:@"/dev/null"] && lstat("/dev/null",&device) == 0 && S_ISCHR(device.st_mode) && device.st_uid == 0;
 }
-static BOOL SameCacheLink(NSString *path, const struct stat *original, NSString *raw) {
+static NSString *DirectoryStamp(struct stat st);
+static BOOL SameCacheLink(NSString *path, NSString *original, NSString *raw) {
     int parent = OpenLogDirectory(path.stringByDeletingLastPathComponent,NO);
     if (parent < 0) return NO;
     struct stat now;
     BOOL same = fstatat(parent,"Cache",&now,AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(now.st_mode) && now.st_uid == getuid() &&
-        now.st_dev == original->st_dev && now.st_ino == original->st_ino && [raw isEqual:CacheLinkText(parent)];
+        [original isEqual:DirectoryStamp(now)] && [raw isEqual:CacheLinkText(parent)];
     close(parent); return same;
 }
 static BOOL PrivateCacheDir(int fd) {
     struct stat st;
     return fd >= 0 && fstat(fd,&st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 0022);
 }
-static int OpenCacheDestination(NSString *profile, NSString *target) {
-    NSString *base = [profile.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Caches"];
+static int OpenCacheDestination(NSString *profile, NSString *target, NSString **missingParent) {
+    NSString *base = [target hasPrefix:[profile stringByAppendingString:@"/"]] ? profile :
+        [profile.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Caches"];
     if (![target hasPrefix:[base stringByAppendingString:@"/"]]) return -1;
     int fd = OpenLogDirectory(base,NO);
-    for (NSString *name in [[target substringFromIndex:base.length+1] pathComponents]) {
+    NSArray *parts = [[target substringFromIndex:base.length+1] pathComponents];
+    for (NSUInteger i=0; i<parts.count; i++) {
+        NSString *name = parts[i];
         if (!PrivateCacheDir(fd)) { if (fd >= 0) close(fd); return -1; }
         int next = openat(fd,name.fileSystemRepresentation,O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0 && errno == ENOENT && missingParent && i+1 == parts.count) {
+            struct stat st;
+            if (fstatat(fd,name.fileSystemRepresentation,&st,AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT &&
+                fstat(fd,&st) == 0) *missingParent = DirectoryStamp(st);
+        }
         close(fd); fd = next;
     }
     if (PrivateCacheDir(fd)) return fd;
@@ -372,17 +390,22 @@ static BOOL NotePeerCache(NSMutableDictionary *ids, NSNumber *account, NSString 
     struct stat st;
     if (fstatat(parent,"Cache",&st,AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
     if (!S_ISLNK(st.st_mode)) return YES;
+    if (st.st_uid != getuid()) return NO;
     NSString *raw = CacheLinkText(parent);
     if (IsDiscardedHTTPCache(raw)) return YES;
-    NSString *target = AccountCacheDestination(profile,relative,raw);
-    int fd = OpenCacheDestination(profile,target);
+    NSString *target = AccountCacheDestination(profile,relative,raw,NULL);
+    NSString *missing = nil, *stamp = DirectoryStamp(st);
+    int fd = OpenCacheDestination(profile,target,&missing);
+    // A peer's private, missing sibling has no directory identity to share with this account.
+    if (missing && [target hasPrefix:[profile stringByAppendingString:@"/"]])
+        return SameCacheLink([profile stringByAppendingPathComponent:relative],stamp,raw);
     if (fd < 0) {
         if (raw) *peerHint = [NSString stringWithFormat:L(@"账号 %02ld：%@ → %@"),(long)account.integerValue,relative,DisplayCacheLink(raw)];
         return NO;
     }
     BOOL ok = fstat(fd,&st) == 0;
     if (ok) ids[CacheFileID(st)] = account;
-    close(fd); return ok;
+    close(fd); return ok && SameCacheLink([profile stringByAppendingPathComponent:relative],stamp,raw);
 }
 // Probe only Cache entries in other accounts, stopping at any redirected or inaccessible parent.
 static BOOL NotePeerPartitions(NSMutableDictionary *ids, NSNumber *account, NSString *profile, int root, NSString **peerHint) {
@@ -408,7 +431,7 @@ static BOOL NotePeerPartitions(NSMutableDictionary *ids, NSNumber *account, NSSt
     closedir(stream); return ok;
 }
 @implementation ProfileCacheCheck
-- (NSString *)peerProblem:(struct stat)target {
+- (NSString *)peerProblem:(NSString *)targetID {
     NSNumber *peer = nil;
     if (!self.peerIDs) {
         self.peerIDs = [NSMutableDictionary dictionary];
@@ -425,7 +448,7 @@ static BOOL NotePeerPartitions(NSMutableDictionary *ids, NSNumber *account, NSSt
             if (!ok) { peer = @(n); self.hint = peerHint; break; }
         }
     }
-    if (!peer) peer = self.peerIDs[CacheFileID(target)];
+    if (!peer && targetID) peer = self.peerIDs[targetID];
     return peer ? [NSString stringWithFormat:L(@"隔离检查失败：无法确认 Cache 与账号 %02ld 的缓存相互独立。"),(long)peer.integerValue] : nil;
 }
 - (NSString *)check:(NSString *)relative link:(const struct stat *)linkInfo {
@@ -433,27 +456,36 @@ static BOOL NotePeerPartitions(NSMutableDictionary *ids, NSNumber *account, NSSt
     int parent = OpenLogDirectory(path.stringByDeletingLastPathComponent,NO);
     NSString *raw = parent >= 0 ? CacheLinkText(parent) : nil;
     if (parent >= 0) close(parent);
-    NSString *target = AccountCacheDestination(self.profile,relative,raw);
+    BOOL unusual = NO;
+    NSString *target = AccountCacheDestination(self.profile,relative,raw,&unusual);
     NSString *failure = nil;
     if (linkInfo->st_uid != getuid()) failure = L(@"隔离检查失败：Cache 链接不属于当前用户，或在检查期间已变化。");
     else if (!target && !IsDiscardedHTTPCache(raw)) failure = L(@"隔离检查失败：链接未指向本账号对应位置的专属缓存。");
     else if (target) {
         struct stat checked, st;
-        int fd = OpenCacheDestination(self.profile,target);
-        if (fd < 0 || fstat(fd,&checked) != 0) {
+        NSString *missing = nil;
+        int fd = OpenCacheDestination(self.profile,target,&missing);
+        if (missing && self.warnings) {
+            failure = [self peerProblem:nil];
+            if (!failure) self.warnings[relative] = @[L(@"缓存目录尚不存在"),raw,DirectoryStamp(*linkInfo),missing];
+        } else if (fd < 0 || fstat(fd,&checked) != 0) {
             if (fd >= 0) close(fd);
             failure = L(@"隔离检查失败：Cache 目标目录不存在，或类型、所有者、写入权限不安全。");
         } else if (!CheckCacheTree(fd)) {
             failure = L(@"隔离检查失败：Cache 目标内有不安全或无法检查的存储项。");
-        } else if (!(failure = [self peerProblem:checked])) {
-            fd = OpenCacheDestination(self.profile,target);
+        } else if (!(failure = [self peerProblem:CacheFileID(checked)])) {
+            fd = OpenCacheDestination(self.profile,target,NULL);
             BOOL same = fd >= 0 && fstat(fd,&st) == 0 && st.st_dev == checked.st_dev && st.st_ino == checked.st_ino;
             if (fd >= 0) close(fd);
             if (!same)
                 failure = L(@"隔离检查失败：Cache 链接不属于当前用户，或在检查期间已变化。");
+            else if (unusual) {
+                if (!self.warnings) failure = L(@"隔离检查失败：链接未指向本账号对应位置的专属缓存。");
+                else self.warnings[relative] = @[L(@"缓存目录名称不常见"),raw,DirectoryStamp(*linkInfo),DirectoryStamp(checked)];
+            }
         }
     }
-    if (!failure && !SameCacheLink(path,linkInfo,raw))
+    if (!failure && !SameCacheLink(path,DirectoryStamp(*linkInfo),raw))
         failure = L(@"隔离检查失败：Cache 链接不属于当前用户，或在检查期间已变化。");
     if (!failure) return nil;
     // The link text is for the local warning only. Logs retain a fixed failure marker.
@@ -461,13 +493,30 @@ static BOOL NotePeerPartitions(NSMutableDictionary *ids, NSNumber *account, NSSt
     return [NSString stringWithFormat:@"%@（%@）",failure,relative];
 }
 @end
-static NSString *ValidateProfileWithCacheHint(NSString *path, NSString *expected, NSString **hint) {
+// Pin each warning to its link and target (or the verified parent of a missing leaf)
+// through the main-queue handoff after the final asynchronous storage check.
+static BOOL CacheWarningsCurrent(NSString *profile, NSDictionary *warnings) {
+    for (NSString *relative in warnings) {
+        NSArray *issue = warnings[relative];
+        NSString *raw = issue[1], *missing = nil;
+        if (!SameCacheLink([profile stringByAppendingPathComponent:relative],issue[2],raw)) return NO;
+        NSString *target = AccountCacheDestination(profile,relative,raw,NULL);
+        int fd = OpenCacheDestination(profile,target,&missing);
+        struct stat st;
+        BOOL matches = fd >= 0 ? fstat(fd,&st)==0 && [issue[3] isEqual:DirectoryStamp(st)] : [issue[3] isEqual:missing];
+        if (fd >= 0) close(fd);
+        if (!matches) return NO;
+    }
+    return YES;
+}
+static NSString *ValidateProfileStorage(NSString *path, NSString *expected, NSString **hint, NSMutableDictionary *warnings) {
     if (hint) *hint = nil;
     NSString *failure = ValidateProfileRoot(path,expected);
     if (failure) return failure;
     if ([path isEqual:ProfilePath(1)] && !ProfileIdentity(1)) return L(@"账号存储隔离检查未通过");
     ProfileCacheCheck *caches = [ProfileCacheCheck new];
     caches.profile = path;
+    caches.warnings = warnings;
     // Chromium's SingletonSocket/SingletonLock are expected links; they are not credential storage.
     for (NSString *relative in @[@"Cookies",@"Cookies-journal",@"Network",@"Local Storage",@"Session Storage",@"IndexedDB",@"Partitions",@"Local State",@"Preferences",@"config.json",@"Cache",@"Code Cache",@"Service Worker",@"ClaudeCodeConfig"]) {
         NSString *item = [path stringByAppendingPathComponent:relative];
@@ -482,6 +531,9 @@ static NSString *ValidateProfileWithCacheHint(NSString *path, NSString *expected
     }
     return nil;
 }
+static NSString *ValidateProfileWithCacheHint(NSString *path, NSString *expected, NSString **hint) {
+    return ValidateProfileStorage(path,expected,hint,nil);
+}
 static NSString *ValidateProfileAtPath(NSString *path, NSString *expected) {
     return ValidateProfileWithCacheHint(path,expected,NULL);
 }
@@ -490,11 +542,11 @@ static NSString *ValidateAccountStorage(NSInteger account) {
     NSString *path = ProfilePath(account);
     return ValidateProfileAtPath(path,path);
 }
-static void ValidateProfileAsync(NSString *path, void (^completion)(NSString *,NSString *)) {
+static void ValidateProfileAsync(NSString *path, NSMutableDictionary *warnings, void (^completion)(NSString *,NSString *)) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             NSString *hint = nil;
-            NSString *failure = ValidateProfileWithCacheHint(path,path,&hint);
+            NSString *failure = ValidateProfileStorage(path,path,&hint,warnings);
             dispatch_async(dispatch_get_main_queue(), ^{ completion(failure,hint); });
         }
     });
@@ -1603,6 +1655,7 @@ static NSAttributedString *TutorialDocumentText(NSString *markdown, CGFloat imag
 @property NSTimeInterval deadline;
 @property NSArray *profile;
 @property NSDictionary *attempt, *project, *receipt;
+@property (copy) NSDictionary *cacheWarnings;
 @property NSString *entry, *link, *prompt, *bundle;
 @property BOOL handoff, returned, failed, timedOut;
 @property NSRunningApplication *app;
@@ -4341,7 +4394,7 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
     if (blocker) { [self alert:L(@"已取消删除") detail:blocker]; return; }
     if (![self menuIsCurrent:item]) return;
     [self.checking addObject:key];
-    ValidateProfileAsync(ProfilePath(account), ^(NSString *problem, NSString *hint) {
+    ValidateProfileAsync(ProfilePath(account),nil, ^(NSString *problem, NSString *hint) {
         [self.checking removeObject:key];
         if (![self menuIsCurrent:item]) return;
         if (problem) { [self alert:L(@"账号存储隔离检查未通过") detail:problem]; return; }
@@ -4501,13 +4554,20 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
 }
 - (NSString *)manualBundle { return ClaudeBundlePath(); }
 - (NSWorkspace *)manualWorkspace { return NSWorkspace.sharedWorkspace; }
-- (void)validateStorage:(NSInteger)account completion:(void (^)(NSString *,NSString *))completion {
-    ValidateProfileAsync(ProfilePath(account),completion);
+- (void)validateStorage:(NSInteger)account warnings:(NSMutableDictionary *)warnings completion:(void (^)(NSString *,NSString *))completion {
+    ValidateProfileAsync(ProfilePath(account),warnings,completion);
 }
 - (void)checkStorage:(ManualRequest *)request then:(void (^)(void))next {
-    [self validateStorage:request.account completion:^(NSString *failure, NSString *hint) {
+    NSMutableDictionary *warnings = [NSMutableDictionary dictionary];
+    [self validateStorage:request.account warnings:warnings completion:^(NSString *failure, NSString *hint) {
         if (![self recheck:request]) return;
-        if (!failure) { next(); return; }
+        if (!failure) {
+            if (request.cacheWarnings && ![request.cacheWarnings isEqual:warnings]) {
+                [self cancelRequest:request reason:L(@"缓存状态已变化，请重新选择账号。")]; return;
+            }
+            request.cacheWarnings = warnings;
+            next(); return;
+        }
         [self cancelRequest:request reason:L(@"账号存储隔离检查未通过")];
         // Only the local dialog may contain a relative item or a cache target.
         [self alert:L(@"账号存储隔离检查未通过") detail:hint.length ? [NSString stringWithFormat:L(@"%@\n链接指向：%@"),failure,hint] : failure];
@@ -4555,11 +4615,20 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
             alert.messageText = [NSString stringWithFormat:L(@"确认启动账号 %02ld？"),(long)n];
             alert.informativeText = [NSString stringWithFormat:L(@"%@\n\n仅读取本机配置，未测试连通性。若需登录，请先核对账号，避免同时进行浏览器认证。"),[report[@"lines"] componentsJoinedByString:@"\n"]];
             [alert addButtonWithTitle:L(@"取消")];
-            [alert addButtonWithTitle:[report[@"ok"] boolValue] ? L(@"确认启动") : L(@"仍然启动")];
+            if (request.cacheWarnings.count) {
+                alert.alertStyle = NSAlertStyleWarning;
+                NSMutableArray *details = [NSMutableArray array];
+                for (NSString *slot in [request.cacheWarnings.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                    NSArray *issue = request.cacheWarnings[slot];
+                    [details addObject:[NSString stringWithFormat:@"%@ · %@ → %@",issue[0],DisplayCacheLink(slot),DisplayCacheLink(issue[1])]];
+                }
+                alert.informativeText = [NSString stringWithFormat:L(@"%@\n\n无法完全核实缓存。继续启动可能导致缓存写入非预期位置或启动失败。不确定时请取消。本次选择不会保存。\n\n%@"),[details componentsJoinedByString:@"\n"],alert.informativeText];
+                [alert addButtonWithTitle:L(@"继续启动")];
+            } else [alert addButtonWithTitle:[report[@"ok"] boolValue] ? L(@"确认启动") : L(@"仍然启动")];
             BOOL confirmed = [self ask:alert] == NSAlertSecondButtonReturn;
             if (![self recheck:request]) return;
             if (!confirmed) { [self cancelRequest:request reason:nil]; return; }
-            [self logRequest:request event:L(@"用户确认启动")];
+            [self logRequest:request event:request.cacheWarnings.count ? L(@"用户确认本次缓存风险并启动") : L(@"用户确认启动")];
             [self checkStorage:request then:^{ [self dispatchRequest:request]; }];
         }];
     }];
@@ -4603,6 +4672,9 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
     if (![self rescanForGeneration:request.generation] || ![self requestCurrent:request]) {
         [self cancelRequest:request reason:nil]; return;
     }
+    if (!CacheWarningsCurrent(ProfilePath(n),request.cacheWarnings)) {
+        [self cancelRequest:request reason:L(@"缓存状态已变化，请重新选择账号。")]; return;
+    }
     [self.requests removeObjectForKey:key]; [self.checking removeObject:key];
     request.submitted = NSDate.date; request.deadline = RequestTime()+35;
     self.pendingLaunches[key] = request; self.starting[key] = request.submitted;
@@ -4621,7 +4693,7 @@ NSInteger SuggestedAccount(NSArray<NSArray *> *candidates, NSInteger exclude, do
     [self logRequest:request event:L(@"已发出启动请求")];
     if (created) [self setInitialSync:n pending:YES];
     [self completeHandoff:request];
-    request.link = nil; request.prompt = nil; request.project = nil;
+    request.link = nil; request.prompt = nil; request.project = nil; request.cacheWarnings = nil;
     [self refresh];
 }
 @end
@@ -4833,7 +4905,7 @@ static void TestPartitionCacheIsolation(NSString *fixture) {
         mkdirs([profile(n.integerValue) stringByAppendingPathComponent:slot]);
         mkdirs(mirror(n.integerValue,slot));
     }
-    for (NSUInteger variant=0; variant<4; variant++) {
+    for (NSUInteger variant=0; variant<5; variant++) {
         for (NSNumber *n in accounts) for (NSString *slot in slots) {
             NSString *link = [profile(n.integerValue) stringByAppendingPathComponent:slot];
             if (variant == 0) continue;
@@ -4843,7 +4915,12 @@ static void TestPartitionCacheIsolation(NSString *fixture) {
                 NSString *up = [slot isEqual:@"Cache"] ? @"../../" : @"../../../../";
                 target = [up stringByAppendingString:[target substringFromIndex:library.length+1]];
             }
-            if (variant == 3) target = @"/dev/null";
+            if (variant == 3) {
+                NSString *local = [link.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Cache.noindex"];
+                mkdirs(local);
+                target = n.integerValue == 1 ? local : n.integerValue == 3 ? @"./Cache.noindex" : @"Cache.noindex";
+            }
+            if (variant == 4) target = @"/dev/null";
             NSCAssert(symlink(target.fileSystemRepresentation,link.fileSystemRepresentation) == 0,@"install cache link");
         }
         for (NSNumber *n in accounts) {
@@ -4886,7 +4963,7 @@ static void TestPartitionCacheIsolation(NSString *fixture) {
     NSString *parent = own.stringByDeletingLastPathComponent;
     NSCAssert(chmod(parent.fileSystemRepresentation,0777)==0 && ValidateProfileAtPath(four,four),@"reject writable intermediate partition folder");
     NSCAssert(chmod(parent.fileSystemRepresentation,0700)==0 && !ValidateProfileAtPath(four,four),@"restored private partition passes");
-    puts("PASS: top-level and partition HTTP caches in accounts 01, 03, 04; absolute, relative, /dev/null, reverse sharing, target and non-cache protections");
+    puts("PASS: top-level and partition HTTP caches in accounts 01, 03, 04; absolute, relative, Cache.noindex, /dev/null, reverse sharing, target and non-cache protections");
 
     NSString *two = profile(2), *three = profile(3);
     NSString *a = [two stringByAppendingPathComponent:@"ClaudeCodeConfig"], *b = [three stringByAppendingPathComponent:@"ClaudeCodeConfig"];
@@ -5123,10 +5200,10 @@ static int SelfTest(void) {
         NSCAssert(ValidateProfileAtPath(a,a),@"hardlinked cookie store rejected");
         // Exercise concurrent checks and main-queue completion without opening or launching any application.
         __block NSUInteger completed = 0;
-        ValidateProfileAsync(a, ^(NSString *failure,NSString *hint) {
+        ValidateProfileAsync(a,nil, ^(NSString *failure,NSString *hint) {
             NSCAssert(NSThread.isMainThread && failure,@"unsafe account fails on main queue"); completed++;
         });
-        ValidateProfileAsync(b, ^(NSString *failure,NSString *hint) {
+        ValidateProfileAsync(b,nil, ^(NSString *failure,NSString *hint) {
             NSCAssert(NSThread.isMainThread && !failure,@"other account passes independently on main queue"); completed++;
         });
         NSCAssert(completed == 0,@"storage validation does not synchronously block its caller");
@@ -5365,19 +5442,29 @@ static int UISettingsTest(NSString *output) {
         NSCAssert(![launcher respondsToSelector:NSSelectorFromString(@"closeAccount:")] &&
                   ![launcher respondsToSelector:NSSelectorFromString(@"activatePID:account:prepare:attempt:")],@"no process controls");
         launcher.snapshotMode = YES; launcher.savedUsageInterface = nil; [launcher updateUsageCards];
-        void (^render)(Launcher *,NSString *) = ^(Launcher *owner, NSString *name) {
-            NSView *view = owner.window.contentView; [view layoutSubtreeIfNeeded];
+        void (^render)(NSWindow *,NSString *) = ^(NSWindow *window, NSString *name) {
+            NSView *view = window.contentView; [view layoutSubtreeIfNeeded];
             NSBitmapImageRep *bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds]; [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
             NSCAssert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[output stringByAppendingPathComponent:name] atomically:YES],@"snapshot saved");
         };
-        void (^capture)(NSString *) = ^(NSString *name) { render(launcher,name); };
+        void (^capture)(NSString *) = ^(NSString *name) { render(launcher.window,name); };
         ManualFixture *protection = NewManualFixture();
+        NSString *cache = [ProfilePath(2) stringByAppendingPathComponent:@"Cache"];
+        NSCAssert(FixtureRoot && [cache hasPrefix:FixtureRoot] && mkdir(ProfilePath(2).fileSystemRepresentation,0700)==0 &&
+                  symlink("Cache.noindex",cache.fileSystemRepresentation)==0,@"synthetic missing cache");
+        protection.answer = NSAlertFirstButtonReturn;
+        protection.duringQuestion = ^(NSAlert *alert) {
+            [alert layout]; render(alert.window,@"cache-warning.png");
+        };
+        [protection refresh]; [protection click:2]; protection.duringQuestion = nil;
+        NSCAssert(protection.prompts==1 && !protection.spy.opens && unlink(cache.fileSystemRepresentation)==0 &&
+                  rmdir(ProfilePath(2).fileSystemRepresentation)==0,@"cancel the cache warning without launching");
         protection.sample = @{@2:@{@202:@101},@3:@{@303:@102}}; [protection refresh];
         NSCAssert(protection.endLoginButton.hidden && !protection.buttons[1].enabled && !protection.buttons[2].enabled,@"normal parallel view has no login action in progress");
-        render(protection,@"parallel.png");
+        render(protection.window,@"parallel.png");
         protection.loginAccount = 2; [protection refresh];
         NSCAssert(!protection.endLoginButton.hidden && !protection.protectionNotice.hidden && !protection.createButton.enabled,@"external instance conflict and manual exit remain visible");
-        render(protection,@"login-conflict.png");
+        render(protection.window,@"login-conflict.png");
         [protection showPage:4];
         NSCAssert(!protection.protectionNotice.hiddenOrHasHiddenAncestor,@"protection conflict remains visible on other pages");
         launcher.usageInterface = @{@1:UsageDemo(@62,@70),@2:UsageDemo(@73,nil)}; [launcher updateUsageCards]; [launcher showPage:0]; capture(@"instances.png");
@@ -5508,7 +5595,7 @@ static int UISettingsTest(NSString *output) {
         Fetch([NSURL URLWithString:@"https://api.anthropic.com/v1/messages"],YES,100,1,nil,^(NSData *data,NSString *failure) { refused = !data && failure.length; });
         NSCAssert(refused,@"Claude requests rejected even with update opt-in"); NetworkEnabled = NO;
         NSCAssert(!launcher.timer && !launcher.statusItem && !launcher.projectStore,@"UI checks do not start normal lifecycle or load projects");
-        puts("PASS: native settings controls, immediate save/reload, reset scope, artwork/interface-usage/notifications, log retention/persistence/filter/paging, whole-card launch, rings and countdowns, no control actions, recent sessions page (paging, show all, target menu), network rejection before session creation; 16 offscreen renders (parallel, login conflict, 3 dark, one sync picker with groups)");
+        puts("PASS: native settings controls, immediate save/reload, reset scope, artwork/interface-usage/notifications, log retention/persistence/filter/paging, whole-card launch, rings and countdowns, no control actions, recent sessions page (paging, show all, target menu), network rejection before session creation; 17 offscreen renders (cache warning, parallel, login conflict, 3 dark, one sync picker with groups)");
     } @finally {
         NetworkEnabled = NO; [preferences synchronize];
     }
