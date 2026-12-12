@@ -11,7 +11,7 @@
 
 每个账号使用独立数据目录。多个已登录的账号可以同时工作。在 **系统设置 → 启动行为** 可开启「打开 Claude Master 时自动记录」。从 **日志记录 → 网络记录…** 选择账号和时段，报告开头显示看见几次运行、几次能核实由 Master 创建、几次有采样缺口。按创建时间可定位单次运行、核对 Clash 证据并导出当前预览。收到平台停用通知时，也可以标记收到时间。网络记录从 Windows 1.9.9、macOS 1.8.8 起提供。macOS 版已在 Apple M4 上用合成桌面实例核对。[macOS 验收范围与实际导出](docs/ACCEPTANCE-macos-claude-master-1.9.9-baseline.md) [使用方法与证据判读](docs/CLAUDE-MASTER.md)
 
-> **macOS 1.9.3（构建 44，2026-12-12）** 修复 `Cache → Cache.noindex` 误报。已核实的同目录独立缓存正常通过。若仅缓存末级目录缺失或名称不常见，可核对风险后选择「继续启动」，只对本次有效。共享或跨账号的缓存仍会拦截。[更新说明](docs/RELEASE-macos-1.9.3.md)
+> **macOS 1.9.4（构建 45，2026-12-12）** 修复其他账号的特殊缓存名称连带阻止本账号启动的问题。仅缓存存疑时可核对风险后选择「继续启动」。启动失败后，卡片显示原因和「重试启动」。已确认共享或跨账号的缓存仍会拦截。[更新说明](docs/RELEASE-macos-1.9.4.md)
 
 > 非官方工具，与 Anthropic 无关联。所有管理功能只在本机执行，不向 Claude／Anthropic 发送任何请求。
 
@@ -47,7 +47,7 @@
 
 ### macOS
 
-1. 从 [Releases](https://github.com/wyl20020808/ClaudeLauncher/releases/latest) 下载 `ClaudeLauncher-1.9.3.dmg`。
+1. 从 [Releases](https://github.com/wyl20020808/ClaudeLauncher/releases/latest) 下载 `ClaudeLauncher-1.9.4.dmg`。
 2. 打开 DMG，把「Claude 启动器」拖到「应用程序」。
 3. 首次打开若提示无法验证开发者：在 Finder 中右键应用选「打开」，或到「系统设置 → 隐私与安全性」点「仍要打开」。
 
