@@ -1010,7 +1010,8 @@ namespace ClaudeLauncher {
             int written = 0, replaced = 0; string failure = null;
             var grouped = new List<KeyValuePair<string, string>>(); string groupFolder = null; // 分组指令：(分组名, 目标侧栏 ID)
             try {
-                try { await ValidateStorage(to); } catch (Exception error) { failure = error.Message; }
+                try { await Task.Run(() => Storage.ValidateForSessionSync(to, Core.Root, ProfileDeletion.Local)); }
+                catch (Exception error) { failure = error.Message; }
                 if (failure == null) failure = await WithSyncProgress("正在写入目标账号", cleans.Count, report => {
                     string config = CodeConfigFolder(to); Func<string> guard = () => SessionSyncGuard(to);
                     Func<string, bool> recycle = path => { try { RecycleBin.Move(path); return true; } catch (Exception error) { Diagnostics.Error("session_sync_recycle", error); return false; } };
@@ -2291,30 +2292,46 @@ namespace ClaudeLauncher {
             if (!closed) { Render(); OfferInitialSyncIfReady(); }
             return healthy;
         }
-        void LogProcessChanges(List<Instance> latest) {
+        void CheckAndLogProcessChanges(List<Instance> latest) {
             bool changed = false;
-            foreach (var gone in instances.Where(x => x.Number > 0 && !latest.Any(y => y.Identity == x.Identity))) {
+            var missing = instances.Where(x => x.Number > 0 && !latest.Any(y => y.Identity == x.Identity))
+                .Select(x => new { Row = x, Exit = processWatch.ExitSummary(x) }).ToList();
+            if (missing.Any(x => x.Exit == null)) {
+                if (healthy) foreach (var gap in missing.Where(x => x.Exit == null))
+                    AddLog("账号 " + Two(gap.Row.Number) + " 本轮未见原进程 PID " + gap.Row.ProcessId + "，原进程仍在运行，已暂停操作。");
+                throw new InvalidOperationException("本轮扫描缺少仍在运行的 Claude 进程，已暂停操作，等待刷新。");
+            }
+            foreach (var entry in missing) {
+                var gone = entry.Row;
                 Diagnostics.Write("account_process_gone", "slot=" + gone.Number + "; pid=" + gone.ProcessId + "; started=" + gone.Started.ToString("o") + "; reason=unknown");
-                AppendLog("账号 " + Two(gone.Number) + " 本轮未见原进程 PID " + gone.ProcessId + "，原因未知。");
+                AppendLog("账号 " + Two(gone.Number) + " 本轮未见原进程 PID " + gone.ProcessId + "，" +
+                    entry.Exit + gone.PackageVersion + "，原因未知。");
                 changed = true;
             }
             foreach (var row in latest.Where(x => x.Number > 0 && !instances.Any(y => y.Identity == x.Identity))) {
+                LaunchRecord receipt;
+                string source = launched.TryGetValue(row.Number, out receipt) && receipt.Matches(row)
+                    ? "匹配本次 Master 启动回执" : "扫描时未匹配本次 Master 启动回执";
+                string parent = row.ParentProcessId == 0 ? "父 PID 未知" : "父 PID " + row.ParentProcessId;
+                using (var master = Process.GetCurrentProcess()) parent += "，Master PID " + master.Id;
                 AppendLog("账号 " + Two(row.Number) + " 扫描发现 PID " + row.ProcessId + "，创建于 " + row.Started.ToString("o") +
-                    (row.ImplicitDefault ? "，未指定账号目录" : "") + (row.ReopenedAfterUpdate ? "，带更新后重开标记" : "") + "。");
+                    (row.ImplicitDefault ? "，未指定账号目录" : "") + (row.ReopenedAfterUpdate ? "，带更新后重开标记" : "") +
+                    (row.Startup ? "，带自启动标记" : "") + (row.RestartedByApp ? "，带应用重启标记" : "") +
+                    row.PackageVersion + "，" + parent + "，" + source + "。");
                 changed = true;
             }
             if (changed) { SaveLogs(); RenderLogs(); }
         }
         void Apply(List<Instance> latest) {
-            networkScanUtc=DateTime.UtcNow;
-            processWatch.Refresh(latest.Where(x => x.Number > 0));
             if (DateTime.UtcNow >= nextHeartbeat) { Diagnostics.Write("heartbeat", "accounts=" + latest.Count(x => x.Number > 0)); nextHeartbeat = DateTime.UtcNow.AddSeconds(30); }
             string processState = Core.ProcessState(latest);
             if (processState != lastProcessState) {
                 processGeneration++;
-                LogProcessChanges(latest);
+                CheckAndLogProcessChanges(latest);
                 Diagnostics.Write("account_process_state", processState); lastProcessState = processState;
             }
+            processWatch.Refresh(latest.Where(x => x.Number > 0));
+            networkScanUtc=DateTime.UtcNow;
             instances = latest;
             // 记录的进程退出、PID 变化或出现重复主进程后，不再沿用“已指定”。
             foreach (int number in launched.Keys.ToArray()) {
@@ -2351,6 +2368,13 @@ namespace ClaudeLauncher {
         // 只撤销隐藏前尚未派发的请求。之后从托盘发起的新操作仍需独立确认。
         internal void CancelPendingOpens() { openGeneration++; }
         bool OpenCancelled(ManualOpen attempt) { return closed || attempt.OpenGeneration != openGeneration; }
+        bool StopStaleOpen(ManualOpen attempt, int number) {
+            if (OpenCancelled(attempt)) return true;
+            if (attempt.ProcessGeneration == processGeneration) return false;
+            attempt.Note("cancelled");
+            Message("账号 " + Two(number) + " 状态已变化，本次未启动。", false);
+            return true;
+        }
         async Task<bool> ScanForOpen(ManualOpen attempt, string title) {
             if (OpenCancelled(attempt)) return false;
             bool ok = await ScanNow();
@@ -2367,19 +2391,16 @@ namespace ClaudeLauncher {
         }
         // link：官方新建会话的预填链接（同步会话 · 侧栏分组），随这次打开交给该账号；为空时与平常相同。
         async Task Select(int number, string link = null, string entryPoint = "window") {
-            var attempt=new ManualOpen(networkMonitor,number,entryPoint) { OpenGeneration=openGeneration };
+            var attempt=new ManualOpen(networkMonitor,number,entryPoint) { OpenGeneration=openGeneration, ProcessGeneration=processGeneration };
             try {
             if (tutorialOverlay != null) return;
             if (IsBusy(number) || deleting || updating || incompleteDeletes.Contains(number)) return;
             Diagnostics.Write("account_click", "slot=" + number);
-            bool wasRunning = Core.Running(number, instances);
+            bool hadSnapshot = healthy || instances.Count != 0;
             if (!await ScanForOpen(attempt,"暂时不能打开账号")) return;
             if (Core.Running(number, instances)) { AlreadyRunning(number, attempt); return; }
-            if (wasRunning) {
-                attempt.Note("cancelled");
-                Message("账号 " + Two(number) + " 状态已变化，本次未启动。", false);
-                return;
-            }
+            if (!hadSnapshot) attempt.ProcessGeneration = processGeneration;
+            if (StopStaleOpen(attempt, number)) return;
             string failure = Core.OpeningBlocker(number, 0, instances, loginAccount, Busy());
             if (failure != null) { Alert("暂时不能打开账号", failure); return; }
             bool create = loginAccount == 0 && !Core.Running(number, instances) && !HasData(number);
@@ -2390,7 +2411,7 @@ namespace ClaudeLauncher {
                     new[] { "直接创建", "进入登录保护", "取消" }, 2, 2);
                 checking.Remove(number);
                 if (choice != 0 && choice != 1) { attempt.Note("cancelled"); return; }
-                if (!await ScanForOpen(attempt,"状态已变化，未创建")) return;
+                if (!await ScanForOpen(attempt,"状态已变化，未创建") || StopStaleOpen(attempt, number)) return;
                 if (choice == 1) { await ProtectAndOpen(number,attempt); return; }
                 failure = Core.OpeningBlocker(number, 0, instances, loginAccount, Busy());
                 if (failure != null || Core.Running(number, instances)) { Alert("状态已变化，未创建", failure ?? "该账号已在运行，请重新点击。"); return; }
@@ -2402,7 +2423,7 @@ namespace ClaudeLauncher {
         }
         // 递归存储检查在后台进行；完成后重新扫描，核对 PID 与登录保护状态再操作。
         async Task CheckAndOpen(int number, int expectedPid, bool create, string link, ManualOpen attempt) {
-            if(attempt==null)attempt=new ManualOpen(null,number,null) { OpenGeneration=openGeneration };
+            if(attempt==null)attempt=new ManualOpen(null,number,null) { OpenGeneration=openGeneration, ProcessGeneration=processGeneration };
             if (IsBusy(number)) return;
             checking.Add(number); errors.Remove(number); cancelledStorageChecks.Remove(number); Render();
             try {
@@ -2412,7 +2433,7 @@ namespace ClaudeLauncher {
             Func<Task<bool>> storageCleared = async () => {
                 Exception problem = null;
                 try { await ValidateStorage(number); } catch (Exception error) { problem = error; }
-                if (OpenCancelled(attempt)) return false;
+                if (StopStaleOpen(attempt, number)) return false;
                 if (problem == null) return true;
                 Diagnostics.Error("storage_check_error", problem);
                 if (riskAccepted && !(problem is StorageNotFolderException)) return true;
@@ -2432,16 +2453,18 @@ namespace ClaudeLauncher {
             Instance running = instances.FirstOrDefault(x => x.Number == number);
             if (running != null) { AlreadyRunning(number, attempt); return; }
             if (!create && loginAccount == 0 && !HasData(number)) { Message("账号目录已变化，未创建新目录。请重新点击。", true); return; }
-            attempt.ProcessGeneration = processGeneration;
+            if (StopStaleOpen(attempt, number)) return;
             Message("正在检测电脑网络环境…", false);
             bool confirmed = false;
             try {
                 var lines = new List<string>();
                 bool available = localProxyCheck && await Task.Run(() => ProxyCheck.Report(out lines));
-                if (OpenCancelled(attempt)) return;
+                if (StopStaleOpen(attempt, number)) return;
                 confirmed = ConfirmLaunch(number, available, lines);
-                if (!confirmed) attempt.Note("cancelled");
-                if (confirmed && !OpenCancelled(attempt)) { attempt.SinceConfirmation.Start(); confirmed = await storageCleared(); }
+                if (!confirmed) { attempt.Note("cancelled"); return; }
+                if (StopStaleOpen(attempt, number)) return;
+                attempt.SinceConfirmation.Start();
+                confirmed = await storageCleared();
             } catch (Exception error) { if (!OpenCancelled(attempt)) Alert("启动前检查失败", error.Message); return; }
             if (!confirmed || !await ScanForOpen(attempt,"实例或保护状态已变化")) return;
             failure = Core.OpeningBlocker(number, expectedPid, instances, loginAccount, Busy().Where(n => n != number));

@@ -75,7 +75,17 @@ internal static class SessionSyncTests {
             Check(SessionSync.WithoutGroup("【甲】 标题 " + suffix, "甲") == " 标题 " + suffix, "groups: remaining title preserved verbatim: " + suffix);
         }
         TitleMigration(Path.Combine(root, "tm"));
-        RoundTrip(Path.Combine(root, "rt"), ui);
+        string round = Path.Combine(root, "rt");
+        string configB = Directory.CreateDirectory(Core.CodeConfig(Core.Folder(2, round))).FullName;
+        string skills = Path.Combine(configB, "skills"), shared = Directory.CreateDirectory(Path.Combine(round, "shared")).FullName;
+        string sentinel = Path.Combine(shared, "keep.txt");
+        File.WriteAllText(sentinel, "untouched");
+        SelfTest.Junction(skills, shared);
+        try {
+            RoundTrip(round, ui);
+            Check(ConfigSync.LinkTarget(skills) == shared && File.ReadAllText(sentinel) == "untouched" &&
+                Directory.GetFileSystemEntries(shared).Length == 1, "publishing and replacing leave the skills junction and target unchanged");
+        } finally { Directory.Delete(skills); }
         string body = Path.Combine(config, "projects", SessionSync.Slug(project), s1 + ".jsonl");
         File.WriteAllText(body, Quote(Block("type", "custom-title", "customTitle", "【门店】原标题（同步 10/26 12:00）", "sessionId", s1)) + "\n" + Quote(Message("user", "u1", null, project, "问")) + "\n" + Quote(Message("assistant", "a1", "u1", project, new object[] { Block("type", "text", "text", "答") })) + "\n");
         var grouped = SessionSync.Clean(body, project, root, null, "门店");
@@ -136,8 +146,8 @@ internal static class SessionSyncTests {
     static void RoundTrip(string root, LauncherUI ui) {
         string project = Path.Combine(root, "project");
         Directory.CreateDirectory(project); project = SessionSync.Real(project);
-        var profiles = new[] { Path.Combine(root, "A"), Path.Combine(root, "B") };
-        var configs = profiles.Select(p => Path.Combine(p, "config")).ToArray();
+        var profiles = new[] { Path.Combine(root, "A"), Core.Folder(2, root) };
+        var configs = new[] { Path.Combine(profiles[0], "config"), Core.CodeConfig(profiles[1]) };
         var ids = new[] { Id(71), Id(72) };
         string slug = SessionSync.Slug(project);
         string[] paths = configs.Select((c, i) => Path.Combine(c, "projects", slug, ids[i] + ".jsonl")).ToArray();
@@ -174,6 +184,7 @@ internal static class SessionSyncTests {
                 Check(picker.Rows[0].IsEnabled && picker.Rows[0].IsChecked == true && picker.Details[0].Text.EndsWith("有更新"), "picker offers the edited version");
             }
             var clean = SessionSync.Clean(paths[from], project, root, ids[to]);
+            if (to == 1) Storage.ValidateForSessionSync(2, root, Path.Combine(root, "Local"));
             string problem = turn == 0 ? SessionSync.Publish(new[] { profiles[to] }, null, configs[to], slug, ids[to], clean.Jsonl, clean.Record, () => null, clean.Stamp)
                 : SessionSync.Replace(new[] { profiles[to] }, null, configs[to], slug, ids[to], clean.Jsonl, clean.Record, clean.Stamp, path => { File.Move(path, Path.Combine(root, "old" + turn)); return true; }, () => null, target);
             Check(problem == null, "round trip write: " + problem);
@@ -411,7 +422,7 @@ internal static class SessionSyncTests {
         Action<object> row = value => lines.Add(Quote(value));
         row(Block("type", "custom-title", "customTitle", "原标题", "sessionId", "SOURCESESSIONID"));
         row(Block("type", "api-request", "apiKey", "SOURCEAPIROW"));
-        row(Message("user", "u1", null, project, "<system-reminder>INJECTED</system-reminder>第一问 me@example.com sk-abcdefghijklmnopqrstu " + outside + " " + inside + " " + mixedOutside + " " + mixedInside + " C:\\Users\\SomeoneElse\\x.txt /c/Users/GitBashName/y.txt 边界 " + home + "2\\keep Bearer abcdefghijklmnopqrstuvwx"));
+        row(Message("user", "u1", null, project, "<system-reminder>INJECTED</system-reminder>第一问 me@example.com sk-abcdefghijklmnopqrstu " + outside + " " + inside + " " + mixedOutside + " " + mixedInside + " C:\\Users\\SomeoneElse\\x.txt /c/Users/GitBashName/y.txt 边界 " + home + " Bearer abcdefghijklmnopqrstuvwx"));
         row(Message("assistant", "a1", "u1", project, new object[] { Block("type", "thinking", "thinking", "PRIVATETHOUGHT", "signature", "SOURCESIGNATURE"), Block("type", "text", "text", "答一"),
             Block("type", "tool_use", "id", "t1", "name", "Edit", "input", Block("file_path", inside, "old_string", "TOOLINPUT")),
             Block("type", "tool_use", "id", "t2", "name", "Read", "input", Block("file_path", outside)),

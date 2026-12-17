@@ -26,7 +26,14 @@ namespace ClaudeLauncher {
         public string Executable;
         public DateTime Started;
         internal string Identity { get { return Number + ":" + ProcessId + "@" + Started.ToString("o"); } }
-        internal bool KnownDesktop, ImplicitDefault, ReopenedAfterUpdate;
+        internal bool KnownDesktop, ImplicitDefault, ReopenedAfterUpdate, Startup, RestartedByApp;
+        internal uint ParentProcessId;
+        internal string PackageVersion {
+            get {
+                var match = Regex.Match(Executable ?? "", @"\\WindowsApps\\Claude_([0-9]{1,5}(?:\.[0-9]{1,5}){3})_", RegexOptions.IgnoreCase);
+                return match.Success ? "，包版本 " + match.Groups[1].Value : "";
+            }
+        }
         internal List<MonitorChild> MonitorChildren;
         internal bool ChildScanComplete;
     }
@@ -142,8 +149,7 @@ namespace ClaudeLauncher {
         internal static List<Instance> Scan(bool monitorChildren) {
             int session;
             using(var master=Process.GetCurrentProcess())session=master.SessionId;
-            string parent=monitorChildren ? ", ParentProcessId" : "";
-            using (var query = new ManagementObjectSearcher("SELECT ProcessId, ExecutablePath, CommandLine, CreationDate"+parent+" FROM Win32_Process WHERE Name='claude.exe' AND SessionId=" + session))
+            using (var query = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE Name='claude.exe' AND SessionId=" + session))
                 return ScanWithRetry(() => {
                     using (var rows = query.Get()) return ParseScan(rows,Root,ProfileDeletion.Local,monitorChildren);
                 });
@@ -227,8 +233,13 @@ namespace ClaudeLauncher {
             int number = NumberFromDirectory(directory, roaming, local);
             string created = row["CreationDate"] as string;
             if (!installed || String.IsNullOrEmpty(created)) throw new IncompleteProcessInfoException();
+            var switches = args.Skip(1).TakeWhile(x => x != "--").ToArray();
+            uint parentPid = 0;
+            try { parentPid = row["ParentProcessId"] as uint? ?? 0; }
+            catch (ManagementException) { } // 父 PID 仅供诊断，缺失不影响账号识别。
             return new Instance { Number=number, ProcessId=Convert.ToInt32(row["ProcessId"]), Executable=path,
-                ImplicitDefault=directory==null, ReopenedAfterUpdate=args.Skip(1).TakeWhile(x=>x!="--").Contains("--reopened-after-update"),
+                ParentProcessId=parentPid, ImplicitDefault=directory==null, ReopenedAfterUpdate=switches.Contains("--reopened-after-update"),
+                Startup=switches.Contains("--startup"), RestartedByApp=switches.Contains("--restarted-by-app"),
                 KnownDesktop=installed, Started=ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime() };
         }
         // Narrow the observer's source set to known install locations. An arbitrary Programs\Claude suffix is insufficient.

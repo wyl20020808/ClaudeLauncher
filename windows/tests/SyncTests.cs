@@ -22,7 +22,6 @@ internal static class SyncTests {
         var rows=pair;
         int requests=0, confirmations=0;
         ui.HasData=n=>n<=3;
-        ui.ValidateStorage=n=>Task.FromResult(0);
         ui.ScanProvider=()=>Task.FromResult(rows.ToList());
         ui.LaunchProvider=(n,confirmed,risk,link,send)=>{send(); requests++;return new LaunchRecord {ProcessId=404};};
         var select=typeof(LauncherUI).GetMethod("Select",flags);
@@ -33,10 +32,29 @@ internal static class SyncTests {
             if (!buttons.Contains("仍然启动")) return cancel;
             confirmations++; change(); return Array.IndexOf(buttons,"仍然启动");
         };
+        Action settle=()=>{rows=pair;Pump((Task)scan.Invoke(ui,null));};
+        ui.ValidateStorage=n=>{change();return Task.FromResult(0);};
+        click();
+        Check(confirmations==0 && requests==0,"02 and 03 disappeared during initial storage check, no 01 confirmation or launch");
+        ui.ValidateStorage=n=>Task.FromResult(0);
+        settle();
+        change();
+        click();
+        Check(confirmations==0 && requests==0,"Stale 01 card cannot start after 02 and 03 disappear on the first scan");
+        settle();
+        var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);
+        rows=new List<Instance>{new Instance { Number=1, ProcessId=49264, ParentProcessId=321, ImplicitDefault=true,
+            Executable=@"D:\PrivatePath\WindowsApps\Claude_18.57950.1.0_x64__pzs8sxrjxfjjc\app\Claude.exe" }};
+        for (int i=0;i<6;i++) Pump((Task)scan.Invoke(ui,null));
+        string observed=logs.Single(x=>x.Text.Contains("扫描发现 PID 49264")).Text;
+        Check(requests==0 && confirmations==0 && observed.Contains("未指定账号目录") && observed.Contains("父 PID 321") &&
+            observed.Contains("扫描时未匹配本次 Master 启动回执") && observed.Contains("包版本 18.57950.1.0") &&
+            !observed.Contains("PrivatePath") && !observed.Contains("重开标记"), "A default process after 02/03 is observed once with no request or inferred update");
+        settle();
         click();
         Check(confirmations==1 && requests==0,"02 and 03 disappeared during confirmation, no delayed 01 launch");
-        rows=pair;
-        change=()=>{rows=new List<Instance>();Pump((Task)scan.Invoke(ui,null));rows=pair;};
+        settle();
+        change=()=>{rows=new List<Instance>();Pump((Task)scan.Invoke(ui,null));settle();};
         click();
         Check(confirmations==2 && requests==0,"Intermediate disappearance cannot be erased by recovery");
         change=()=>{
@@ -44,6 +62,7 @@ internal static class SyncTests {
             ui.ScanProvider=()=>{throw new IncompleteProcessInfoException();};
             Pump((Task)scan.Invoke(ui,null));
             ui.ScanProvider=read;
+            settle();
         };
         click();
         Check(confirmations==3 && requests==0,"Failed scan during confirmation invalidates it despite recovery");
@@ -53,7 +72,6 @@ internal static class SyncTests {
         rows=new List<Instance> { new Instance { Number=1,ProcessId=404,ImplicitDefault=true,ReopenedAfterUpdate=true } };
         Pump((Task)scan.Invoke(ui,null));
         Pump((Task)scan.Invoke(ui,null));
-        var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);
         Check(logs.Count(x=>x.Text.Contains("带更新后重开标记"))==1 && requests==1,"Update marker is recorded once and never starts a process");
     }
     static void HiddenWindowChecks(string root, BindingFlags flags) {

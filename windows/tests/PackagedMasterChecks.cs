@@ -413,7 +413,20 @@ internal static partial class PackagedMasterChecks {
             var wrong=scan();
             var changed=wrong.Single(row=>row.Number==1);
             changed.Started=changed.Started.AddMilliseconds(-1500);
-            Call(ui,"Apply",wrong);Call(monitor,"SendRoots");
+            // 新版宿主先复核旧句柄。再单独给采集器错误的出生时间，验证它自己的内核复核。
+            var watch=ui.GetType().GetField("processWatch",member);
+            if (watch!=null && watch.FieldType.GetMethod("ExitSummary",member)!=null) {
+                bool rejected=false;
+                try { Call(ui,"Apply",wrong); }
+                catch (TargetInvocationException error) {
+                    rejected=error.InnerException is InvalidOperationException && error.InnerException.Message.Contains("仍在运行");
+                }
+                Check(rejected && Field<List<Instance>>(ui,"instances").Single(x=>x.Number==1).Started!=changed.Started,
+                    "Host refuses a contradictory birth time while the original handle is alive");
+                Call(ui,"Apply",scan());
+                Set(ui,"instances",wrong);
+            } else Call(ui,"Apply",wrong);
+            Call(monitor,"SendRoots");
             var gap=Field<TextBlock>(monitor,"coverageGap");
             Wait(()=>gap.Visibility==Visibility.Visible && Status(monitor).Contains("系统快照未复核到部分主进程"),"Bad fixture birth time exposes an explicit root-identity gap");
             var gapStart=((long[])elapsed.GetValue(monitor)).ToArray();

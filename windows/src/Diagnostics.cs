@@ -8,6 +8,17 @@ using System.Web.Script.Serialization;
 namespace ClaudeLauncher {
     public sealed class ProcessWatch : IDisposable {
         readonly System.Collections.Generic.Dictionary<string, Process> processes = new System.Collections.Generic.Dictionary<string, Process>();
+        // 只查 Refresh 即将释放的原句柄。null 表示原进程仍在运行，本轮清单不可信。
+        internal string ExitSummary(Instance row) {
+            Process process;
+            if (processes.TryGetValue(row.Identity, out process)) {
+                try {
+                    if (!process.HasExited) return null;
+                    return "已退出，退出码 " + process.ExitCode + "，退出时间 " + process.ExitTime.ToUniversalTime().ToString("o");
+                } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
+            }
+            return "未核实退出";
+        }
         public void Refresh(System.Collections.Generic.IEnumerable<Instance> latest) {
             var rows = latest.Where(x => x.Started != DateTime.MinValue).ToArray();
             foreach (string key in processes.Keys.Where(key => !rows.Any(row => row.Identity == key)).ToArray()) { processes[key].Dispose(); processes.Remove(key); }

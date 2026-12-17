@@ -103,20 +103,23 @@ public static class LauncherTests {
             };
             var external=start(2,"external");
             using (var query = new System.Management.ManagementObjectSearcher(
-                "SELECT ProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId=" + external.ProcessId))
+                "SELECT ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId=" + external.ProcessId))
             using (var rows = query.Get())
             using (var row = rows.Cast<System.Management.ManagementObject>().Single()) {
                 row["ExecutablePath"] = null; // Only this in-memory copy of the fixture row.
                 var recovered = Core.ParseProcess(row, roaming, local);
                 Check(recovered.Number == 2 && external.Matches(recovered) && recovered.Executable == executable,
                     "Missing WMI path recovered from the matching process handle");
+                using (var host=System.Diagnostics.Process.GetCurrentProcess())
+                    Check(recovered.ParentProcessId == host.Id, "Parent PID is available without starting network recording");
                 string command = (string)row["CommandLine"];
-                row["CommandLine"] = "Claude.exe --reopened-after-update --example=private-value";
+                row["CommandLine"] = "Claude.exe --reopened-after-update --startup --restarted-by-app --example=private-value";
                 var reopened = Core.ParseProcess(row, roaming, local);
-                Check(reopened.Number == 1 && reopened.ImplicitDefault && reopened.ReopenedAfterUpdate,
+                Check(reopened.Number == 1 && reopened.ImplicitDefault && reopened.ReopenedAfterUpdate && reopened.Startup && reopened.RestartedByApp,
                     "Recognize update marker without inferring who launched a default profile");
-                row["CommandLine"] = command + " -- --reopened-after-update";
-                Check(!Core.ParseProcess(row, roaming, local).ReopenedAfterUpdate, "Positional text is not an update marker");
+                row["CommandLine"] = command + " -- --reopened-after-update --startup --restarted-by-app";
+                var positional=Core.ParseProcess(row, roaming, local);
+                Check(!positional.ReopenedAfterUpdate && !positional.Startup && !positional.RestartedByApp, "Positional text is not a restart marker");
                 row["CommandLine"] = command;
                 row["ExecutablePath"] = Path.Combine(root, @"Other\Programs\Claude\Claude.exe");
                 try { Core.ParseProcess(row, roaming, local); Check(false,"Unverified install path must block scan"); }
@@ -143,7 +146,7 @@ public static class LauncherTests {
                 snapshot.Clear();
                 foreach(var child in children) {
                     using(var query=new System.Management.ManagementObjectSearcher(
-                        "SELECT ProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId="+child.Id))
+                        "SELECT ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId="+child.Id))
                     using(var rows=query.Get())foreach(System.Management.ManagementObject row in rows)using(row)
                         snapshot.Add(Core.ParseProcess(row,roaming,local));
                 }
@@ -210,13 +213,19 @@ public static class LauncherTests {
             typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
             Check(!waiting.ContainsKey(1) && lastErrors.ContainsKey(1) && lastErrors[1].Contains("未能核实"),"Late window cannot turn an expired request into success");
             var before=operations.ToArray();
-            for(int i=0;i<2;i++) typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{new List<Instance>{read().Single(x=>x.Number==1)}});
+            ui.ScanProvider=()=>System.Threading.Tasks.Task.FromResult(read().Where(x=>x.Number==1).ToList());
+            Check(!refresh() && !refresh(),"An incomplete scan cannot retire the original live process handles");
+            var retained=(List<Instance>)typeof(LauncherUI).GetField("instances",flags).GetValue(ui);
+            Check(retained.Any(x=>x.Number==2) && retained.Any(x=>x.Number==3),"Retain the last complete snapshot while paused");
             Check(operations.SequenceEqual(before),"When other accounts disappear, refresh never starts another account");
             var log = LauncherUI.LogText((List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui));
             Check(log.Contains("账号 02 本轮未见原进程 PID " + external.ProcessId) && log.Contains("账号 03 本轮未见原进程 PID ") &&
                 log.Contains("账号 01 扫描发现 PID ") && log.Contains("未指定账号目录") && log.Contains("账号 01 启动调用返回 PID "),
                 "Export distinguishes disappearance, observed default process and Master launch receipt");
-            typeof(LauncherUI).GetMethod("Apply",flags).Invoke(ui,new object[]{read()});
+            Check(log.Contains("原进程仍在运行") && log.Contains("，匹配本次 Master 启动回执") && log.Contains("扫描时未匹配本次 Master 启动回执") &&
+                log.Contains("父 PID ") && !log.Contains(executable),"Export distinguishes a scan gap and an independent start without executable paths");
+            ui.ScanProvider=provider;
+            Check(refresh(), "A complete scan clears the pause");
             LauncherUI.RequireCurrentConfirmation(false,true,TimeSpan.Zero);
             foreach(var gate in new[]{Tuple.Create(true,true,0),Tuple.Create(false,false,0),Tuple.Create(false,true,35)})
                 try { LauncherUI.RequireCurrentConfirmation(gate.Item1,gate.Item2,TimeSpan.FromSeconds(gate.Item3));Check(false,"Expired or cancelled consent must block dispatch"); }
@@ -265,6 +274,28 @@ public static class LauncherTests {
                 && Environment.GetEnvironmentVariable("LOCALAPPDATA")==root,"Verified fixture worker for abrupt exit");
             worker.Kill();
             WaitForMonitor(()=>!monitor.Recording && monitor.Status.Contains("最后有效采样"),"Worker exit exposes discovery time and last valid sample");
+            // 仅让本测试启动的管道夹具正常退出。在相邻两轮 WMI 扫描之间，从夹具外部入口启动默认进程。
+            Action<int> finish = n => {
+                int pid=read().Single(r=>r.Number==n).ProcessId;
+                var child=children.Single(p=>p.Id==pid);
+                child.StandardInput.Close();
+                Check(child.WaitForExit(5000) && child.ExitCode==0,"Pipe fixture exited normally");
+                children.Remove(child); child.Dispose();
+            };
+            finish(1); finish(6);
+            Check(refresh() && snapshot.Select(x=>x.Number).OrderBy(x=>x).SequenceEqual(new[]{2,3}),"Only 02 and 03 remain");
+            var pair=snapshot.ToArray();
+            var previousUse=uses[1];
+            int launches=operations.Count;
+            finish(2); finish(3);
+            var independent=start(1,"external");
+            for(int i=0;i<6;i++) Check(refresh(),"Read external default after other processes exited");
+            var lines=((List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui)).Select(x=>x.Text).ToList();
+            foreach(var gone in pair)
+                Check(lines.Any(line=>line.Contains("本轮未见原进程 PID "+gone.ProcessId+"，已退出，退出码 0")),"Verified exit appears in ordinary log");
+            Check(operations.Skip(launches).SequenceEqual(new[]{"external-1"}) && uses[1]==previousUse &&
+                lines.Single(line=>line.Contains("扫描发现 PID "+independent.ProcessId+"，")).Contains("扫描时未匹配本次 Master 启动回执"),
+                "External default observed once without any Master dispatch or recent-use update");
         } finally {
             System.Threading.SynchronizationContext.SetSynchronizationContext(sync);
             foreach(var child in children)using(child) { child.StandardInput.Close();if(!child.WaitForExit(5000))throw new IOException("Isolated helper did not exit"); }
@@ -510,6 +541,9 @@ public static class LauncherTests {
                     System.Threading.Thread.Sleep(50);
                 }
                 Check(recorded, "Process exit code was not logged");
+                Check(watch.ExitSummary(new Instance { Number=10, ProcessId=child.Id, Started=birth }).Contains("退出码 17") &&
+                    watch.ExitSummary(new Instance { Number=1, ProcessId=child.Id, Started=birth.AddSeconds(-1) })=="未核实退出",
+                    "Export uses the original exit handle and rejects a reused PID");
             }
         }
         // 构造原生界面以验证 XAML 和控件，测试不显示窗口、不启动 Claude。

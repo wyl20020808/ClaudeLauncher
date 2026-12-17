@@ -183,6 +183,12 @@ namespace ClaudeLauncher {
             return owner != null && (owner.Equals(me.User) || owner.Equals(me.Owner) || owner.Equals(Administrators));
         }
         public static void Validate(int number, string roaming, string local, bool recursive) {
+            Validate(number, roaming, local, recursive, false);
+        }
+        internal static void ValidateForSessionSync(int number, string roaming, string local) {
+            Validate(number, roaming, local, true, true);
+        }
+        static void Validate(int number, string roaming, string local, bool recursive, bool sessionSync) {
             string[] folders = ProfileDeletion.Candidates(number, roaming, local);
             // 不是文件夹时确实无法启动：先于其他原因报告，“仍然继续”不能越过（SPEC 存储校验）。
             foreach (string folder in folders)
@@ -197,17 +203,22 @@ namespace ClaudeLauncher {
                     if ((attributes.Value & FileAttributes.ReparsePoint) != 0) throw new IOException("账号目录路径含链接或重定向，已停止：" + entry);
                 }
                 if (Attributes(folder) == null) continue;
-                foreach (string name in Items) Check(Path.Combine(folder, name), recursive, folder);
+                foreach (string name in Items) Check(Path.Combine(folder, name), recursive, folder, sessionSync);
             }
         }
         // 逐项检查存储项及其内部：不跟随链接，检查期间消失的条目跳过，其余异常一律停止。
-        static void Check(string root, bool recursive, string folder) {
+        static void Check(string root, bool recursive, string folder, bool sessionSync) {
             var pending = new Stack<string>(); pending.Push(Extended(root));
             while (pending.Count > 0) {
                 string path = pending.Pop(), shown = Display(path);
                 FileAttributes? attributes = Attributes(path);
                 if (attributes == null) continue;
                 if ((attributes.Value & FileAttributes.ReparsePoint) != 0) {
+                    // 会话只写 projects 和侧栏记录。仅核对 skills 目录链接本身，不解析或访问其目标。
+                    if (sessionSync && String.Equals(shown, Path.Combine(Core.CodeConfig(folder), "skills"), StringComparison.OrdinalIgnoreCase)) {
+                        using (var link = OpenMetadata(path)) Metadata(link, shown, true, reparse:true);
+                        continue;
+                    }
                     bool shared;
                     try { shared = DebugLogLinkAllowed(shown,folder) || ConfigSync.SharedLinkAllowed(root, shown); }
                     catch (IOException error) { throw new IOException(error.Message.TrimEnd('。') + "：" + shown, error); }
@@ -383,6 +394,7 @@ namespace ClaudeLauncher {
                 Directory.CreateDirectory(Path.GetDirectoryName(code));
                 Junction(code, target);
                 Rejects(() => Storage.Validate(2, roaming, local), "深层 Code 存储链接必须拒绝");
+                Rejects(() => Storage.ValidateForSessionSync(2, roaming, local), "会话同步不得放行 projects 链接");
                 Directory.Delete(code);
                 Storage.Validate(2, roaming, local);
                 string debug = Directory.CreateDirectory(Path.Combine(Core.CodeConfig(folder),"debug")).FullName;
@@ -417,6 +429,19 @@ namespace ClaudeLauncher {
                 catch (IOException error) { Check(error.Message.Contains(@"skills\shared"), "联接拒绝提示缺少路径"); }
                 Directory.Delete(skill);
                 Storage.Validate(2, roaming, local);
+                string skills = Path.GetDirectoryName(skill);
+                Directory.Delete(skills);
+                Junction(skills, target);
+                try {
+                    Storage.ValidateForSessionSync(2, roaming, local);
+                    Rejects(() => Storage.Validate(2, roaming, local), "同步例外不能授权启动");
+                    Junction(Path.Combine(deep, "skills"), target);
+                    try { Rejects(() => Storage.ValidateForSessionSync(2, roaming, local), "其他位置同名链接必须拒绝"); }
+                    finally { Directory.Delete(Path.Combine(deep, "skills")); }
+                    Junction(code, target);
+                    try { Rejects(() => Storage.ValidateForSessionSync(2, roaming, local), "有 skills 联接时仍须检查 projects"); }
+                    finally { Directory.Delete(code); }
+                } finally { Directory.Delete(skills); }
                 // 长路径（超过 260 字符，Claude 缓存常见）：正常文件通过，深层硬链接仍拒绝
                 string longDir = Path.Combine(folder, "Cache", new string('d', 120), new string('e', 120), new string('f', 120));
                 Directory.CreateDirectory(Storage.Extended(longDir));
@@ -815,7 +840,7 @@ namespace ClaudeLauncher {
             File.WriteAllBytes(unsigned, new byte[4096]);
             Check(Updates.Signer(unsigned) == null, "未签名文件应返回空签名者");
         }
-        static void Junction(string link, string target) {
+        internal static void Junction(string link, string target) {
             var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c mklink /J \"" + link + "\" \"" + target + "\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
             using (var process = Process.Start(info)) { process.StandardOutput.ReadToEnd(); process.WaitForExit(); Check(process.ExitCode == 0, "无法创建目录链接夹具"); }
         }
