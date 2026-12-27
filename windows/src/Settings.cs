@@ -8,15 +8,16 @@ using Microsoft.Win32;
 namespace ClaudeLauncher {
     // 启动器自己的偏好（SPEC 系统设置 [Windows]）：%LOCALAPPDATA%\Claude-MultiLauncher\settings.json，不写 Claude 数据。
     public sealed class LauncherSettings {
+        // 禁止 CLR 在自检切换到隔离目录以前提前缓存本机路径。
+        static LauncherSettings() { }
         public bool CloseToBackground = true, ShowTray = true, RememberPage, ShowArtwork = true, ShowUsage = true, LocalNotifications = true, NotificationSound, AllowUpdates;
         public string StartPage = "instances";
         public int AccountSort, Theme = 1, Language;
-        public bool AutoNetworkRecording;
         public int RefreshInterval = 3, LogLimit = 500, UsageAlert = 80;
         // 读取失败的原因（已回落默认）；由调用方决定是否记录。
         public string LoadError;
 
-        public static readonly string[] Pages = { "instances", "accounts", "logs", "settings", "projects" };
+        public static readonly string[] Pages = { "instances", "accounts", "logs", "settings", "projects", "network" };
         public static readonly int[] Intervals = { 1, 3, 5 }, LogLimits = { 100, 500, 1000 };
         public static readonly string DataDirectory = Path.Combine(ProfileDeletion.Local, "Claude-MultiLauncher");
         public static readonly string DefaultPath = Path.Combine(DataDirectory, "settings.json");
@@ -30,14 +31,13 @@ namespace ClaudeLauncher {
             return new Dictionary<string, object> {
                 { "theme", Theme }, { "language", Language }, { "accountSort", AccountSort }, { "usageAlert", UsageAlert }, { "closeToBackground", CloseToBackground }, { "showTray", ShowTray }, { "rememberPage", RememberPage }, { "startPage", StartPage },
                 { "refreshInterval", RefreshInterval }, { "showArtwork", ShowArtwork }, { "showUsage", ShowUsage }, { "logLimit", LogLimit },
-                { "localNotifications", LocalNotifications }, { "notificationSound", NotificationSound }, { "allowUpdates", AllowUpdates }, { "autoNetworkRecording", AutoNetworkRecording } };
+                { "localNotifications", LocalNotifications }, { "notificationSound", NotificationSound }, { "allowUpdates", AllowUpdates } };
         }
         // 逐项按类型与可选值校验，异常项回落默认；不接受未知键以外的任何路径、命令或地址。
         public static LauncherSettings FromValues(IDictionary<string, object> values) {
             var d = new LauncherSettings();
             return new LauncherSettings {
                 Theme = Pick(values,"theme",new[]{0,1,2},d.Theme), Language = Pick(values,"language",new[]{0,1},d.Language),
-                AutoNetworkRecording = Flag(values, "autoNetworkRecording", false),
                 AccountSort = Pick(values, "accountSort", new[] { 0, 1, 2 }, d.AccountSort),
                 UsageAlert = Pick(values, "usageAlert", new[] { 0, 70, 80, 90 }, d.UsageAlert),
                 CloseToBackground = Flag(values, "closeToBackground", d.CloseToBackground), ShowTray = Flag(values, "showTray", d.ShowTray),
@@ -73,7 +73,7 @@ namespace ClaudeLauncher {
         }
         // 导出已保存的偏好：不含账号、别名、项目、凭据、登录保护或上次页面。
         public string ExportJson() {
-            var values = Values(); values.Remove("autoNetworkRecording");
+            var values = Values();
             return Serialize(new Dictionary<string, object> { { "version", 1 }, { "settings", values } });
         }
 
@@ -85,7 +85,7 @@ namespace ClaudeLauncher {
             var incoming = (Dictionary<string, object>)data;
             var values = Values();
             foreach (var pair in incoming) {
-                if (pair.Key=="autoNetworkRecording" || !values.ContainsKey(pair.Key)) continue;
+                if (!values.ContainsKey(pair.Key)) continue;
                 var trial = new Dictionary<string, object>(values); trial[pair.Key] = pair.Value;
                 object parsed = FromValues(trial).Values()[pair.Key];
                 if (Object.Equals(parsed, pair.Value)) values[pair.Key] = parsed;

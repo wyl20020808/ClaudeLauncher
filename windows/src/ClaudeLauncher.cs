@@ -11,7 +11,6 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Markup;
@@ -138,7 +137,6 @@ namespace ClaudeLauncher {
         public static string CodeConfig(string folder) { return Path.Combine(folder, "ClaudeCodeConfig"); }
         public static string[] InstallationCandidates(string local, string programFiles, string programFilesX86) {
             return new[] {
-                Path.Combine(local, @"Microsoft\WindowsApps\claude-desktop.exe"),
                 Path.Combine(local, @"AnthropicClaude\Claude.exe"),
                 Path.Combine(local, @"Programs\Claude\Claude.exe"),
                 Path.Combine(programFiles, @"Claude\Claude.exe"),
@@ -296,40 +294,67 @@ namespace ClaudeLauncher {
             if (found.Count > 1) return "同一目录发现多个主进程，未激活或结束任何实例。请自行检查 Claude 窗口。";
             return null;
         }
+        // 只读当前用户的包登记。仅接受唯一的主包，更新交替期不猜版本，不调用执行别名。
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int GetPackagesByPackageFamily(string family, ref uint count, out IntPtr name, ref uint length, StringBuilder names);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int GetPackagePathByFullName(string name, ref uint length, StringBuilder path);
+        internal static string RegisteredDesktop(string local) {
+            const string family = "Claude_pzs8sxrjxfjjc";
+            uint count=1, length=512;
+            var name=new StringBuilder((int)length);
+            IntPtr first;
+            int result=GetPackagesByPackageFamily(family, ref count, out first, ref length, name);
+            if (result==0 && count==0) return null;
+            if (result!=0 || count!=1 || !Regex.IsMatch(name.ToString(), @"^Claude_\d+\.\d+\.\d+\.\d+_(?:x64|arm64|x86|neutral)__pzs8sxrjxfjjc$", RegexOptions.IgnoreCase))
+                throw new InvalidOperationException("无法唯一核实 Claude 安装包。请等待更新完成后再试。");
+            length=32768;
+            var directory=new StringBuilder((int)length);
+            if (GetPackagePathByFullName(name.ToString(),ref length,directory)!=0)
+                throw new InvalidOperationException("无法核实 Claude 安装位置，未启动。");
+            string path=Path.Combine(directory.ToString(),@"app\Claude.exe");
+            if (!IsInstalledDesktop(path,local) || !File.Exists(path))
+                throw new InvalidOperationException("Claude 安装位置已变化，未启动。");
+            return path;
+        }
         public static string FindExecutable(List<Instance> running) {
-            string existing = running.Where(x => x.KnownDesktop).Select(x => x.Executable).FirstOrDefault(File.Exists);
-            if (existing != null) return existing;
             string local = KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData);
+            var active = running.Where(x => x.KnownDesktop).Select(x => x.Executable).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (active.Length > 0) {
+                if (active.Length != 1 || !IsInstalledDesktop(active[0],local) || !File.Exists(active[0]))
+                    throw new InvalidOperationException("运行中的 Claude 安装位置不一致或已变化，未启动。");
+                if (active[0].IndexOf(@"\WindowsApps\",StringComparison.OrdinalIgnoreCase)>=0 &&
+                    !String.Equals(RegisteredDesktop(local), active[0], StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("运行中的 Claude 与当前安装包不一致，未启动。");
+                return active[0];
+            }
+            string package=RegisteredDesktop(local);
+            if (package!=null) return package;
             foreach (string path in InstallationCandidates(local, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86))) {
                 if (File.Exists(path)) return path;
-            }
-            // 商店安装可能关闭了执行别名；只读取当前用户的包安装位置。
-            var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
-                "-NoLogo -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage -Name Claude | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation\"");
-            info.UseShellExecute = false; info.CreateNoWindow = true; info.RedirectStandardOutput = true; info.RedirectStandardError = true;
-            info.StandardOutputEncoding = Encoding.UTF8;
-            using (var process = Process.Start(info)) {
-                if (!process.WaitForExit(8000)) { process.Kill(); throw new InvalidOperationException("查找 Claude 超时，请确认已安装桌面版，再点击刷新。"); }
-                string location = process.StandardOutput.ReadToEnd().Trim();
-                if (process.ExitCode == 0 && location.Length > 0) {
-                    string path = Path.Combine(location, @"app\Claude.exe");
-                    if (File.Exists(path)) return path;
-                }
             }
             throw new InvalidOperationException("未找到 Claude 桌面版。请先安装，再重新点击账号。");
         }
         public static bool HasData(int number) {
             return ProfileDeletion.Candidates(number, Root, ProfileDeletion.Local).Any(Directory.Exists);
         }
-        // 查找安装位置（可能调用 PowerShell）只发生在用户确认后的手动启动中。
+        // 只有本次手动启动确认后的短窗口允许查安装位置和创建数据目录。
         internal static LaunchRecord LaunchWithReceipt(int number, List<Instance> confirmed, bool riskAccepted, string link, Action validate, Action dispatch) {
+            validate();
             string executable = FindExecutable(confirmed);
+            validate();
             if (DeletionJournal.IsPending(number, ProfileDeletion.Local)) throw new IOException("该账号删除未完成，请先重试删除。");
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
             validate();
+            EnsureColdStart(number, confirmed, Scan());
+            validate();
             var info = PrepareLaunch(number, executable, Root, link);
             Recheck(number, Root, ProfileDeletion.Local, riskAccepted);
-            EnsureColdStart(number, confirmed, Scan());
+            validate();
+            var latest = Scan();
+            EnsureColdStart(number, confirmed, latest);
+            if (!String.Equals(executable, FindExecutable(latest), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("启动期间安装位置已变化，未启动。");
             dispatch();
             DateTime requested = DateTime.UtcNow;
             using (var child = Process.Start(info)) {
@@ -387,7 +412,8 @@ namespace ClaudeLauncher {
         public static int Read(string local) {
             try {
                 int number;
-                return Int32.TryParse(System.IO.File.ReadAllText(File(local)).Trim(), out number) && number >= 1 && number <= 10 ? number : 0;
+                System.IO.File.GetAttributes(File(local)); // 仅文件不存在时按未设置处理。
+                return Int32.TryParse(LocalFiles.Read(File(local), 64).Trim(), out number) && number >= 1 && number <= 10 ? number : 0;
             } catch (FileNotFoundException) { return 0; } catch (DirectoryNotFoundException) { return 0; }
         }
         public static void Save(string local, int number) {
@@ -400,7 +426,7 @@ namespace ClaudeLauncher {
     }
 
     public static class Native {
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError=true)]
         static extern SafeFileHandle OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32.dll")]
         static extern bool GetProcessTimes(SafeFileHandle process, out long created, out long exited, out long kernel, out long user);
@@ -423,17 +449,13 @@ namespace ClaudeLauncher {
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
-        [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr window);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
-        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string name);
         [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
         public static IntPtr WindowFor(int processId) {
             IntPtr found = IntPtr.Zero; long area = -1;
             EnumWindows(delegate(IntPtr window, IntPtr unused) {
                 uint process; GetWindowThreadProcessId(window, out process);
-                if (process == processId && IsWindowVisible(window) && GetWindowTextLength(window) > 0) {
+                if (process == processId && IsWindowVisible(window)) {
                     Rect rect;
                     if (GetWindowRect(window, out rect)) {
                         long size = (long)(rect.Right - rect.Left) * (rect.Bottom - rect.Top);
@@ -444,15 +466,19 @@ namespace ClaudeLauncher {
             }, IntPtr.Zero);
             return found;
         }
-        public static bool IsMinimized(IntPtr window) { return window != IntPtr.Zero && IsIconic(window); }
+        // 仅在手动核对时短暂查询。若原 PID 仍在却无法核对身份，拒绝将缺项当成已退出。
         internal static bool SameProcess(Instance expected) {
-            if (expected.Started==DateTime.MinValue)return false;
-            try { using(var process=Process.GetProcessById(expected.ProcessId))
-                return process.StartTime.ToUniversalTime().Ticks / 10 == expected.Started.ToUniversalTime().Ticks / 10;
-            } catch(ArgumentException) { return false; } catch(InvalidOperationException) { return false; }
-            catch(System.ComponentModel.Win32Exception) { return false; }
+            if (expected.Started == DateTime.MinValue) return false;
+            using (var process = OpenProcess(0x1000, false, expected.ProcessId)) {
+                if (process.IsInvalid) {
+                    if (Marshal.GetLastWin32Error() == 87) return false; // ERROR_INVALID_PARAMETER: PID no longer exists
+                    throw new IncompleteProcessInfoException();
+                }
+                long created, exited, kernel, user;
+                if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) throw new IncompleteProcessInfoException();
+                return exited == 0 && DateTime.FromFileTimeUtc(created).Ticks / 10 == expected.Started.ToUniversalTime().Ticks / 10;
+            }
         }
-        public static int ForegroundProcess() { uint process; GetWindowThreadProcessId(GetForegroundWindow(), out process); return (int)process; }
 
     }
 
@@ -462,13 +488,11 @@ namespace ClaudeLauncher {
         [STAThread]
         public static int Main(string[] args) {
             if (args.Length == 1 && args[0] == "--self-test") { Diagnostics.Disabled=true; return KnownFolderPaths.RunTest(SelfTest.Entry); }
-            Diagnostics.Write("startup", "os=" + Environment.OSVersion + "; runtime=" + Environment.Version);
+            if (args.Contains("--usage-interface-check")) return 2; // 已停用，旧命令也不能打开窗口或读 Claude。
             AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e) { Diagnostics.Error("unhandled_exception", e.ExceptionObject as Exception); };
             TaskScheduler.UnobservedTaskException += delegate(object sender, UnobservedTaskExceptionEventArgs e) { Diagnostics.Error("unobserved_task", e.Exception); e.SetObserved(); };
-            AppDomain.CurrentDomain.ProcessExit += delegate { Diagnostics.Write("process_exit", "exitCode=" + Environment.ExitCode); };
             if (args.Length == 1 && args[0] == "--apply-update") return Updates.Install();
 
-            if (args.Length == 1 && args[0] == "--usage-interface-check") return UsageInterface.Check();
             if(args.Length==3 && args[0]=="--restart-launcher") {
                 int pid; long ticks;
                 if(!Int32.TryParse(args[1],out pid)||!Int64.TryParse(args[2],out ticks)) return 1;
@@ -482,7 +506,6 @@ namespace ClaudeLauncher {
                 bool owns;
                 try { owns = mutex.WaitOne(0); } catch (AbandonedMutexException) { owns = true; }
                 if (!owns) {
-                    Diagnostics.Write("existing_launcher", "复用已打开的启动器");
                     try { using (var signal = EventWaitHandle.OpenExisting(ShowSignalName)) signal.Set(); return 0; }
                     catch (WaitHandleCannotBeOpenedException) { } // 旧版未提供启动器专用信号时不改变任何窗口。
                     return 0;

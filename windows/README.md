@@ -1,3 +1,15 @@
+## Windows 2.0.5 · 主动刷新，启动须确认（本地候选，未发布）
+
+在左侧「网络检测」页点「开始检测」，直接查看本机 DNS、IPv6、默认路由、代理例外、PAC 和本地监听风险。单次快照不保存，不联网、不拦截。要核对按账号归属的连接，请单独手动开始「网络记录」，在详情里点「隐私检测」。[如何解读结果](../docs/CLAUDE-MASTER.md#隐私检测)。
+
+打开后，先点「刷新状态」。页面只显示上次核对的结果和时间。后台不轮询、不监听退出、不读取 Claude 界面。旧用量只作历史参考。看到 01 只表示默认目录，不能证明登录身份或启动来源。
+
+启动未运行的账号时，先核对编号，再确认。离开 Master、隐藏或最小化会撤销尚未发出的请求。切换到其他账号、恢复窗口和退出 Claude 都由用户自行操作。启动检查只核对本机配置和监听状态，不测试连接。
+
+「网络记录」需每次手动开始。切离 Master、最小化或关闭详情即停止，返回后不会续录。更新也需手动检查。装新版前请自行退出旧版 Master，安装器不会替你关闭任何窗口。
+
+下方各节保留历史版本行为。以 [当前规格](../docs/SPEC.md) 和 [事件核对](../docs/STATUS.md) 为准。
+
 ## Windows 2.0.4 · 会话同步与进程复核
 
 如果 `ClaudeCodeConfig\skills` 本身是目录链接，同步会话只核对该链接本身。无需删除技能或移动账号目录。启动时仍会单独检查隔离风险。同步目标仍须正常退出，项目和侧栏记录不能经链接写入。
@@ -141,7 +153,7 @@ C# 5 / .NET Framework 4.8 WPF（系统自带），无 NuGet 依赖。构建脚�
 | 界面 | WPF 代码构建，水墨五页（实例、账号、项目、日志、系统设置六分类），支持系统／浅／深主题与中文／English |
 | 设置 | `%LOCALAPPDATA%\Claude-MultiLauncher\settings.json`（`src/Settings.cs`）；开机启动为 HKCU Run 的 `ClaudeMultiLauncher` 值 |
 
-目录：`src/` 生产源码（`ClaudeLauncher.cs` 核心逻辑，`LauncherUI.cs` 界面与流程，`Storage.cs` 存储校验与自检），`tests/` 自动检查，`scripts/` 构建、安装包与发布工具，`installer/` Inno Setup 脚本，`assets/` 图标与更新验签公钥，`updates/` 自建更新服务，`docs/` 开发、设计和用户说明。界面插画取自仓库根目录 `resources/ui/*.webp`，构建时转为 JPEG 内嵌，客户电脑不需要 WebP 解码器。
+目录：`src/` 生产源码（`ClaudeLauncher.cs` 核心逻辑，`LauncherUI.cs` 界面与流程，`Storage.cs` 存储校验，`SelfTest.cs` 内置自检），`tests/` 自动检查，`scripts/` 构建、安装包与发布工具，`installer/` Inno Setup 脚本，`assets/` 图标与更新验签公钥，`updates/` 自建更新服务，`docs/` 开发、设计和用户说明。界面插画取自仓库根目录 `resources/ui/*.webp`，构建时转为 JPEG 内嵌，客户电脑不需要 WebP 解码器。
 
 ## 构建与自检
 

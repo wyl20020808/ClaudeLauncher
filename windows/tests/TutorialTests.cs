@@ -29,22 +29,19 @@ internal static class TutorialTests {
     static void Fixture(string root) {
         string settings = Path.Combine(root, "settings.json"), seen = settings + ".tutorialSeen";
         var state = new List<Instance> { new Instance { Number = 1, ProcessId = 111 } };
-        // 只自动播放一次；登录保护时推迟，不占用这一次。
-        var protect = new LauncherUI(new LauncherSettings(), settings); protect.Snapshot(0, state);
-        typeof(LauncherUI).GetField("loginAccount", Flags).SetValue(protect, 3);
-        Check(!protect.StartTutorialIfFirstRun() && !File.Exists(seen), "login protection postpones the tour without using it up");
         var ui = new LauncherUI(new LauncherSettings(), settings);
         int launches = 0, asks = 0; ui.LaunchProvider = (n, path, accepted, link, dispatch) => { launches++; return new LaunchRecord { ProcessId=1 }; }; ui.AskOverride = (t, d, b, c, s) => { asks++; return c; };
         ui.ScanProvider = () => { throw new InvalidOperationException("the tour must not scan"); };
         var host = (FrameworkElement)ui.Snapshot(1, state);
-        Check(ui.StartTutorialIfFirstRun() && File.Exists(seen), "first run plays and records immediately");
+        Field<Window>(ui, "window").RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        Check(Field<Canvas>(ui,"tutorialOverlay")==null && !File.Exists(seen),"No first-run overlay or first-run write");
+        ui.StartTutorial();
         Check(Field<Canvas>(ui, "tutorialOverlay") != null && Field<int>(ui, "page") == 0, "starts at the welcome step on the instances page");
         Check(StepCount(ui) == 7, "seven steps with an account");
-        Check(!ui.StartTutorialIfFirstRun(), "already running");
         ui.CloseTutorial(); Check(Field<int>(ui, "page") == 1 && Field<Canvas>(ui, "tutorialOverlay") == null, "skip returns to the page it started from");
-        Check(!ui.StartTutorialIfFirstRun(), "skipping still counts as seen");
+        Check(!File.Exists(seen), "Skipping the manual tour leaves no file");
         var later = new LauncherUI(new LauncherSettings(), settings); later.Snapshot(0, state);
-        Check(!later.StartTutorialIfFirstRun(), "not shown again after restart");
+        Check(Field<Canvas>(later, "tutorialOverlay")==null && !File.Exists(seen), "Not shown again after restart");
         var empty = new LauncherUI(new LauncherSettings(), Path.Combine(root, "other.json")); empty.Snapshot(0, new List<Instance>());
         empty.StartTutorial(); Check(StepCount(empty) == 6, "the account step is omitted without accounts"); empty.CloseTutorial();
         Check(!File.Exists(Path.Combine(root, "other.json.tutorialSeen")), "manual playback does not touch the first-run record");

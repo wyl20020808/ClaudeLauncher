@@ -84,7 +84,7 @@ internal static partial class PackagedMasterChecks {
     static void CheckHostPaths(object ui,object monitor,string root,string local) {
         foreach(string field in new[]{"settingsPath","lastPagePath","namesPath","logPath","usagePath"})
             Check(Within(root,Field<string>(ui,field)),"Host path is in isolated fixture: "+field);
-        Check(Within(root,Field<string>(monitor,"inputsPath")) && Field<string>(monitor,"recordBase")==local,
+        Check(monitor.GetType().GetField("inputsPath",member)==null && Field<string>(monitor,"recordBase")==local,
               "Explicit host settings and record broker paths resolve inside fixture");
     }
     static bool IsRecording(object monitor) {return (bool)monitor.GetType().GetProperty("Recording",member).GetValue(monitor,null);}
@@ -121,28 +121,41 @@ internal static partial class PackagedMasterChecks {
         string settings=Path.Combine(root,"restart-settings.json");
         Func<LauncherUI> open=()=>(LauncherUI)Activator.CreateInstance(typeof(LauncherUI),member,null,
             new object[]{LauncherSettings.Load(settings),settings,false},null);
+        File.WriteAllText(settings,"{\"version\":1,\"autoNetworkRecording\":true,\"allowUpdates\":true,\"refreshInterval\":1}");
+        bool hadDirectory=Directory.Exists(records);
+        int count=hadDirectory ? Directory.GetFiles(records,"session-*.jsonl").Length : 0;
         var ui=open();
         var page=(DependencyObject)Call(ui,"Snapshot",3,new List<Instance>());
-        var toggle=Descendants(page).OfType<CheckBox>().Single(t=>AutomationProperties.GetName(t)=="打开 Claude Master 时自动记录");
-        Action<bool> set=value=>{toggle.IsChecked=value;toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));};
-        set(true);
-        var monitor=Field<object>(ui,"networkMonitor");
+        Check(!Descendants(page).OfType<CheckBox>().Any(t=>AutomationProperties.GetName(t)=="打开 Claude Master 时自动记录"),"Cannot grant persistent recording permission");
+        Check(Field<object>(ui,"networkMonitor")==null && !LauncherSettings.Load(settings).Values().ContainsKey("autoNetworkRecording"),"Prior recording consent is ignored");
+        Check(typeof(LauncherUI).GetField("timer",member)==null && typeof(LauncherUI).GetField("processWatch",member)==null,"No passive process poller or exit listener");
+        Check(!typeof(LauncherUI).Assembly.GetReferencedAssemblies().Any(a=>a.Name=="UIAutomationClient"),"No client reading the official accessibility tree");
+        var reopened=open();
+        int networkPage=Array.IndexOf(LauncherSettings.Pages,"network");
+        if(networkPage>=0) {
+            var tab=Field<Button[]>(reopened,"nav")[networkPage];
+            tab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var panel=Field<Grid[]>(reopened,"pages")[networkPage];
+            Check(panel.Visibility==Visibility.Visible && Descendants(panel).OfType<Button>().Any(b=>AutomationProperties.GetAutomationId(b)=="PrivacyCheck" &&
+                (string)b.Content=="开始检测") && Field<object>(reopened,"privacyWindow")==null,"Packaged Network check opens inline and waits for a click");
+            Console.WriteLine("NETWORK PAGE PASS: dedicated page, manual check, no automatic recording");
+        }
+        Check(Field<object>(reopened,"networkMonitor")==null && Directory.Exists(records)==hadDirectory && (!hadDirectory || Directory.GetFiles(records,"session-*.jsonl").Length==count),"Reopen creates no worker or journal");
+        var monitor=Call(ui,"EnsureNetworkMonitor");
         try {
             CheckHostPaths(ui,monitor,root,local);
-            Wait(()=>IsRecording(monitor) && LauncherSettings.Load(settings).AutoNetworkRecording,"Packaged setting enables and persists consent");
-            set(false);
-            Wait(()=>!IsRecording(monitor) && !LauncherSettings.Load(settings).AutoNetworkRecording,"Disabling auto-record stops the packaged collector");
-            var reopened=open();
-            int count=Directory.GetFiles(records,"session-*.jsonl").Length;
-            Call(reopened,"ApplyRecordingPreference");
-            Check(Field<object>(reopened,"networkMonitor")==null && Directory.GetFiles(records,"session-*.jsonl").Length==count,"Reopen with saved off preference creates no worker or journal");
-            set(true);
-            Wait(()=>IsRecording(monitor),"Recovered from disabled state before fixture interruption");
+            Click(monitor,"start");
+            Wait(()=>IsRecording(monitor),"Explicit click starts the collector");
+            Call(Application.Current,"OnDeactivated",EventArgs.Empty);
+            Wait(()=>!IsRecording(monitor) && !Field<bool>(monitor,"stopping"),"Switching away stops the manual session");
+            Call(Application.Current,"OnActivated",EventArgs.Empty);
+            Check(!IsRecording(monitor) && !Field<bool>(monitor,"starting"),"Returning to Master cannot resume recording");
+            Click(monitor,"start");
+            Wait(()=>IsRecording(monitor),"Fresh click starts the collector before fixture interruption");
             var owned=Field<Process>(monitor,"worker");
             Check(String.Equals(owned.MainModule.FileName,Path.Combine(root,"ClaudeNetworkObserver.exe"),StringComparison.OrdinalIgnoreCase),"Only terminate this test's packaged collector");
             owned.Kill();
             Wait(()=>!IsRecording(monitor) && Status(monitor).Contains("未记录"),"Collector interruption exposes the end of valid collection");
-            set(false);
         } finally {Call(monitor,"Finish");}
     }
     static bool HasSocket(string report,string kind,string protocol) {
@@ -350,8 +363,6 @@ internal static partial class PackagedMasterChecks {
             } finally {heartbeat.Stop();}
             var observed=(long[])elapsed.GetValue(monitor);
             Console.WriteLine("TIMED fixture 01={0} ms; fixture 02={1} ms; union={2} ms",observed[1],observed[2],observed[0]);
-            ((Window)monitor).Close();
-            Check((bool)monitor.GetType().GetProperty("Recording",member).GetValue(monitor,null),"Details close keeps collecting");
             Click(monitor,"stop");
             Wait(()=>!(bool)monitor.GetType().GetProperty("Recording",member).GetValue(monitor,null),"Pause confirms stop");
             var json=new JavaScriptSerializer();
@@ -413,19 +424,18 @@ internal static partial class PackagedMasterChecks {
             var wrong=scan();
             var changed=wrong.Single(row=>row.Number==1);
             changed.Started=changed.Started.AddMilliseconds(-1500);
-            // 新版宿主先复核旧句柄。再单独给采集器错误的出生时间，验证它自己的内核复核。
-            var watch=ui.GetType().GetField("processWatch",member);
-            if (watch!=null && watch.FieldType.GetMethod("ExitSummary",member)!=null) {
+            // 宿主短暂核对 PID 与创建时间，采集器再独立复核一次。
+            {
                 bool rejected=false;
                 try { Call(ui,"Apply",wrong); }
                 catch (TargetInvocationException error) {
                     rejected=error.InnerException is InvalidOperationException && error.InnerException.Message.Contains("仍在运行");
                 }
                 Check(rejected && Field<List<Instance>>(ui,"instances").Single(x=>x.Number==1).Started!=changed.Started,
-                    "Host refuses a contradictory birth time while the original handle is alive");
+                    "Host refuses a contradictory birth time with a short-lived identity query");
                 Call(ui,"Apply",scan());
                 Set(ui,"instances",wrong);
-            } else Call(ui,"Apply",wrong);
+            }
             Call(monitor,"SendRoots");
             var gap=Field<TextBlock>(monitor,"coverageGap");
             Wait(()=>gap.Visibility==Visibility.Visible && Status(monitor).Contains("系统快照未复核到部分主进程"),"Bad fixture birth time exposes an explicit root-identity gap");
@@ -550,6 +560,23 @@ internal static partial class PackagedMasterChecks {
                         if(line.StartsWith("  "+item.Key+" · "+item.Value,StringComparison.Ordinal))correct++;
                     }
                     Check(correct==10,"Ten independent cold launches agree with the external operation ledger: "+correct+"/10");
+                    var privacy=monitor.GetType().GetProperty("Privacy",member);
+                    if(privacy!=null) { // Older published packages predate the privacy view.
+                        var evidence=privacy.GetValue(monitor,null);
+                        var signals=Field<Dictionary<string,SortedSet<int>>>(evidence,"Seen");
+                        Check(signals["direct"].SetEquals(new[]{4}) && signals["node-other"].SetEquals(new[]{4}),
+                            "Privacy flags DIRECT and the unlisted node only for fixture account 04");
+                        var legacy=typeof(LauncherUI).GetField("networkCheck",member)==null?(Window)Call(ui,"BuildPrivacy"):null;
+                        var inline=legacy==null?Field<object>(ui,"networkCheck"):legacy.Content;
+                        var snapshot=Activator.CreateInstance(assembly.GetType("ClaudeLauncher.PrivacySnapshot",true),true);
+                        Call(inline,"Display",snapshot,evidence,true);
+                        var lines=Descendants((DependencyObject)inline).OfType<TextBlock>().Select(t=>t.Text).ToArray();
+                        Check(lines.Contains("代理选择直连") && lines.Contains("节点不符") && lines.Any(t=>t.Contains("账号 04")) &&
+                            lines.All(t=>!t.Contains("FirstFixture") && !t.Contains("OtherFixture") && !t.Contains("claude.ai")),
+                            "Packaged privacy view renders both risks without disclosing destinations or node names");
+                        if(legacy!=null)legacy.Close();
+                        Console.WriteLine("PRIVACY PASS: DIRECT and node mismatch attributed to 04, view redacted");
+                    }
                     string seriesExport=CheckExport(monitor,records,"Ten-start series preview matches the exported bytes");
                     if(retainExport)File.Copy(seriesExport,Path.Combine(root,"verified-fixture-export.txt"),true);
                 }

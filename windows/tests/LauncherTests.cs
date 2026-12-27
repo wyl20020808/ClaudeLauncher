@@ -161,7 +161,7 @@ public static class LauncherTests {
                 WaitForMonitor(()=>task.IsCompleted,"Manual account operation completed");task.GetAwaiter().GetResult();
             };
             read();
-            monitor.SetAutomatic(true);
+            monitor.StartRecording();
             WaitForMonitor(()=>monitor.Recording,"Fixture recorder started after the independent account");
             click(1,"window");
             var scan = typeof(LauncherUI).GetMethod("ScanNow",flags);
@@ -214,7 +214,7 @@ public static class LauncherTests {
             Check(!waiting.ContainsKey(1) && lastErrors.ContainsKey(1) && lastErrors[1].Contains("未能核实"),"Late window cannot turn an expired request into success");
             var before=operations.ToArray();
             ui.ScanProvider=()=>System.Threading.Tasks.Task.FromResult(read().Where(x=>x.Number==1).ToList());
-            Check(!refresh() && !refresh(),"An incomplete scan cannot retire the original live process handles");
+            Check(!refresh() && !refresh(),"An incomplete scan checks missing identities without persistent handles");
             var retained=(List<Instance>)typeof(LauncherUI).GetField("instances",flags).GetValue(ui);
             Check(retained.Any(x=>x.Number==2) && retained.Any(x=>x.Number==3),"Retain the last complete snapshot while paused");
             Check(operations.SequenceEqual(before),"When other accounts disappear, refresh never starts another account");
@@ -259,13 +259,13 @@ public static class LauncherTests {
             wmi.Started=wmi.Started.AddMilliseconds(1);
             Check(!external.Matches(wmi) && !Native.SameProcess(wmi),"A reused PID cannot inherit a receipt");
             Check(!Core.IsInstalledDesktop(executable,Path.Combine(root,"different")),"Lookalike executable outside the install root");
-            typeof(NetworkMonitorWindow).GetMethod("StartRecording",flags).Invoke(monitor,new object[]{false});
+            monitor.StartRecording();
             WaitForMonitor(()=>monitor.Recording,"Separate recording");
             prior("click",null,DateTimeOffset.UtcNow);
             monitor.Pause();WaitForMonitor(()=>!monitor.Recording,"Separate recording stopped");
             string next=Directory.GetFiles(journalDirectory,"session-*.jsonl").Single(f=>f!=file);
             Check(!File.ReadAllText(next).Contains("\"attempt\""),"A late callback from a prior authorization is discarded");
-            typeof(NetworkMonitorWindow).GetMethod("StartRecording",flags).Invoke(monitor,new object[]{false});
+            monitor.StartRecording();
             WaitForMonitor(()=>monitor.Recording && (DateTimeOffset)typeof(NetworkMonitorWindow).GetField("lastValid",flags).GetValue(monitor)>DateTimeOffset.MinValue,
                 "Isolated worker reported a valid system sample");
             // Kill only this test window's own child, after checking its packaged image and isolated record root.
@@ -292,7 +292,7 @@ public static class LauncherTests {
             for(int i=0;i<6;i++) Check(refresh(),"Read external default after other processes exited");
             var lines=((List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui)).Select(x=>x.Text).ToList();
             foreach(var gone in pair)
-                Check(lines.Any(line=>line.Contains("本轮未见原进程 PID "+gone.ProcessId+"，已退出，退出码 0")),"Verified exit appears in ordinary log");
+                Check(lines.Any(line=>line.Contains("本轮未见原进程 PID "+gone.ProcessId) && line.Contains("未监听退出，原因未知") && !line.Contains("退出码")),"Manual snapshot cannot invent an exit code");
             Check(operations.Skip(launches).SequenceEqual(new[]{"external-1"}) && uses[1]==previousUse &&
                 lines.Single(line=>line.Contains("扫描发现 PID "+independent.ProcessId+"，")).Contains("扫描时未匹配本次 Master 启动回执"),
                 "External default observed once without any Master dispatch or recent-use update");
@@ -332,6 +332,62 @@ public static class LauncherTests {
             monitor.Finish();stalled.writing.Dispose();stalled.resume.Dispose();
         }
     }
+    static void TestPrivacyCheck() {
+        Func<string,System.Net.IPAddress> ip=System.Net.IPAddress.Parse;
+        var empty=PrivacyItem.Report(new PrivacySnapshot(),null,false);
+        Check(empty.All(r=>r.Level==PrivacyItem.Unknown),"No evidence cannot mean no risk");
+        var local=new PrivacySnapshot { RoutesKnown=true };
+        local.AddAdapter(false,new[]{ip("fe80::1"),ip("fd00::1234"),ip("::ffff:8.8.8.8"),ip("2001:db8::1")},
+            new[]{ip("::1"),ip("127.0.0.1"),ip("::ffff:127.0.0.1"),ip("::"),ip("ff02::2")});
+        Check(local.GlobalV6==0 && local.LocalV6==3 && local.LocalDns==2 && !local.DnsOutside,"Link-local, ULA, mapped and documentation addresses are not public IPv6");
+        local.ReadProxy(true,"localhost:7890",false,null,new[]{new System.Net.IPEndPoint(ip("::1"),7890)});
+        Check(local.Missing.Count==0 && !local.Wildcard,"localhost may listen on IPv6");
+        var items=PrivacyItem.Report(local,null,false);
+        Check(items.All(r=>r.Level!=PrivacyItem.Risk && r.Level!=PrivacyItem.Review),"Loopback DNS and local IPv6 alone do not imply a leak");
+        Check(items.Any(r=>r.Title=="公网出口 IP" && r.Level==PrivacyItem.Unknown),"No egress assertion without evidence");
+        var s=new PrivacySnapshot { RoutesKnown=true, Split6=true, Default4=true };
+        s.AddAdapter(true,new[]{ip("fd01::1")},new[]{ip("10.1.2.3"),ip("198.18.0.2")});
+        s.AddAdapter(false,new[]{ip("2606:4700:4700::1111")},new[]{ip("10.1.2.3"),ip("2001:4860:4860::8888"),ip("8.8.8.8")});
+        Check(s.Adapters==2 && s.Tunnels==1 && s.DnsAdapters==2 && s.InternalDns==2 && s.ExternalDns==2 && s.DnsV6==1 && s.DnsOutside,"DNS scope, duplicates and multiple adapters");
+        Check(s.GlobalV6==1 && s.V6Outside,"Non-tunnel IPv6 is visible");
+        s.ReadProxy(true,"http=127.0.0.2:7890;https=[::1]:7891;socks=example.invalid:7777",true,"private.invalid;*",
+            new[]{new System.Net.IPEndPoint(ip("127.0.0.1"),7890),new System.Net.IPEndPoint(ip("::"),7891)});
+        Check(s.Wildcard && s.Missing.SetEquals(new[]{7890}) && s.AllBypass && s.Remote && s.Pac,"Separate missing listener, wildcard, PAC, bypass and remote proxy");
+        var e=new PrivacyEvidence();
+        e.Observe(1,"event",new[]{"direct","dns","ipv6","not-a-signal"});
+        e.Observe(1,"event",new[]{"dns"});
+        e.Observe(3,"event",new[]{"dns","failed","exit-other"});
+        e.Observe(0,"监测空档",new[]{"stun"});
+        e.Observe(11,"event",new[]{"stun"});
+        Check(e.Gap && e.Seen.Count==5 && e.Seen["dns"].SetEquals(new[]{1,3}),"Session aggregates only known signals by verified account");
+        items=PrivacyItem.Report(s,e,false);
+        Check(items[0].Level==PrivacyItem.Risk && items.Any(i=>i.Title=="出口不符" && i.Level==PrivacyItem.Risk) &&
+            items.Any(i=>i.Title=="记录缺口" && i.Level==PrivacyItem.Unknown),"Evidence has priority and keeps gaps visible");
+        Check(items.Any(i=>i.Title=="DNS 端口 53" && i.Level==PrivacyItem.Review && i.Detail.Contains("01, 03")) &&
+            items.Any(i=>i.Title=="默认路由" && i.Detail.Contains("/1")),"Port signals are clues, not proof");
+        Check(items.All(i=>!i.Detail.Contains(".invalid") && !i.Detail.Contains("2606:") && !i.Detail.Contains("10.1.2.3") && !i.Detail.Contains("127.0.0.")),"No raw address or exception list in privacy output");
+        e.Observe(3,"event",new[]{"exit-match","exit-multiple"});
+        items=PrivacyItem.Report(s,e,true);
+        Check(items.Any(i=>i.Title=="同一账号多个出口" && i.Level==PrivacyItem.Review) && items.Any(i=>i.Title=="出口清单匹配") &&
+            items.Any(i=>i.Title=="出口不符"),"A match cannot cancel an earlier exit mismatch");
+        var failed=new PrivacySnapshot { Partial=true };
+        failed.ReadProxy(true,"127.0.0.1:8080",false,null,null);
+        Check(PrivacyItem.Report(failed,null,false).All(i=>i.Level==PrivacyItem.Unknown),"Missing listener data does not imply failed proxy");
+        var view=new PrivacyView(new Button());
+        view.BeginRead();
+        Check(!view.Refresh.IsEnabled,"Privacy refresh serialized");
+        view.Display(s,e,true);
+        Check(view.Refresh.IsEnabled && Children(view).OfType<TextBlock>().Any(b=>b.Text=="代理入口异常"),"Privacy view renders synthetic risk");
+        view.BeginRead(); view.Display(local,null,false);
+        Check(!Children(view).OfType<TextBlock>().Any(b=>b.Text=="代理入口异常"),"Refresh replaces old result");
+        var embedded=new PrivacyView(new Button(),true);
+        embedded.Display(s,e,true);
+        embedded.ClearPreviousSession(e);
+        Check(Children(embedded).OfType<TextBlock>().Any(b=>b.Text=="代理入口异常"),"Same session keeps the snapshot");
+        embedded.ClearPreviousSession(null);
+        Check((string)embedded.Refresh.Content=="开始检测" && !Children(embedded).OfType<TextBlock>().Any(b=>b.Text.Contains("账号 01")),"Closing details drops displayed account evidence");
+    }
+
     static void TestNetworkMonitor() {
         string sandbox = Path.Combine(Path.GetTempPath(), "claude-master-wpf-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(sandbox);
@@ -345,13 +401,17 @@ public static class LauncherTests {
             Environment.SetEnvironmentVariable("LOCALAPPDATA", sandbox);
             NetworkMonitorWindow.RecordBaseOverride=sandbox;
             string inputsPath=Path.Combine(sandbox,"monitor-inputs.json");
-            monitor = new NetworkMonitorWindow(parent, () => new Instance[0], delegate {},inputsPath);
+            monitor = new NetworkMonitorWindow(parent, () => new Instance[0], delegate {});
             var nodes = Children(monitor).ToList();
             var buttons = nodes.OfType<Button>().ToDictionary(b => (string)b.Content);
             Func<string, Button> button = label => buttons[Appearance.Text(label)];
             Action<string> click = label => button(label).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var report = nodes.OfType<TextBox>().Single(b => AutomationProperties.GetName(b) == "脱敏报告预览");
             string directory = Path.Combine(sandbox, "Claude Master", "Network Records");
+            bool requested=false;
+            monitor.CheckPrivacy=()=>requested=true;
+            click("隐私检测");
+            Check(requested && monitor.Privacy==null && !monitor.Recording && !Directory.Exists(directory),"Privacy action cannot start recording");
             click("预览报告");
             WaitForMonitor(() => report.Text.Contains("暂无"), "Empty preview reaches the packaged observer");
             Check(!Directory.Exists(directory), "Preview must not create a journal");
@@ -363,8 +423,9 @@ public static class LauncherTests {
             Check(!Directory.Exists(directory) && !report.Text.Contains("private-node"),"Clash-only preview is read-only and redacted");
             click("开始记录");
             WaitForMonitor(() => button("停止记录").IsEnabled, "Start from the network window");
-            monitor.Close();
-            Check(monitor.Recording && !monitor.IsVisible,"Manual recording survives closing the details");
+            var receive=typeof(NetworkMonitorWindow).GetMethod("Receive",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
+            receive.Invoke(monitor,new object[]{@"{""type"":""event"",""kind"":""外联路径待核验"",""account"":2,""text"":""fixture"",""signals"":[""ipv6"",""dns""]}"});
+            Check(monitor.Privacy.Seen["ipv6"].Contains(2) && monitor.Privacy.Seen["dns"].Contains(2),"Observer signal decoding");
             click("标记收到停用通知");
             click("停止记录");
             WaitForMonitor(() => !button("停止记录").IsEnabled, "Stop from the network window");
@@ -388,12 +449,9 @@ public static class LauncherTests {
             nodes.OfType<ComboBox>().Single(box=>AutomationProperties.GetName(box)=="账号").SelectedIndex=1;
             Check(runs.Items.Count==0 && !button("保存脱敏报告").IsEnabled,"Changing account invalidates run navigation and export");
             nodes.OfType<ComboBox>().Single(box=>AutomationProperties.GetName(box)=="账号").SelectedIndex=0;
-            monitor.SetAutomatic(true);
-            WaitForMonitor(()=>monitor.Recording && File.Exists(inputsPath),"Local consent starts a hidden session and remembers selected inputs");
-            monitor.Close();
-            Check(monitor.Recording && !monitor.IsVisible,"Closing details while opted in keeps recording");
-            var timer=nodes.OfType<TextBlock>().Single(b=>AutomationProperties.GetName(b)=="本次监测计时");
-            WaitForMonitor(()=>!timer.Text.Contains("00:00:00　"),"Background collection updates the device clock");
+            click("开始记录");
+            WaitForMonitor(()=>monitor.Recording && !File.Exists(inputsPath),"Manual sessions never remember automatic inputs");
+            Check(monitor.Privacy.Seen.Count==0,"New recording clears previous privacy signals");
             string rotated=Path.Combine(sandbox,"prior.log");
             File.WriteAllText(rotated,DateTime.UtcNow.AddMinutes(-20).ToString("o")+" [TCP] 127.0.0.1:55010 --> claude.ai:443 using DIRECT\n");
             monitor.Preview(rotated);
@@ -401,37 +459,23 @@ public static class LauncherTests {
             Check(monitor.Recording && nodes.OfType<TextBox>().Any(b=>b.Text==log),"Historical reconciliation preserves the live source and session");
             monitor.Pause();
             WaitForMonitor(()=>!monitor.Recording,"Pause ends this session");
-            monitor.SetAutomatic(true);
-            Check(!monitor.Recording,"Applying unchanged consent does not resume a paused session");
-            monitor.Finish();
-            monitor=new NetworkMonitorWindow(parent,()=>new Instance[0],delegate {},inputsPath);
-            monitor.SetAutomatic(true);
-            WaitForMonitor(()=>monitor.Recording,"Next startup resumes after consent");
-            Check(!monitor.IsVisible && Children(monitor).OfType<TextBox>().Any(x=>x.Text==log),"Restores approved local file in the background");
-            monitor.SetAutomatic(false);
-            WaitForMonitor(()=>!monitor.Recording,"Disabling consent stops the active recording");
-            monitor.Finish(); monitor=null;
+            click("开始记录");
+            WaitForMonitor(()=>monitor.Recording,"Only a new explicit click resumes collection");
+            monitor.Close();
+            Check(monitor.Privacy==null,"Closing network details discards privacy evidence");
+            Check(!monitor.Recording && monitor.LaunchSession < 0 && !File.Exists(inputsPath),"Closing stops a manual session and leaves no future consent");
+            monitor=null;
 
             string settingsPath=Path.Combine(sandbox,"settings.json");
-            var ui=new LauncherUI(new LauncherSettings(),settingsPath);
-            var toggle=Children(ui.Snapshot(3,new List<Instance>())).OfType<CheckBox>().Single(b=>AutomationProperties.GetName(b)=="打开 Claude Master 时自动记录");
+            File.WriteAllText(settingsPath,"{\"version\":1,\"autoNetworkRecording\":true,\"allowUpdates\":true}");
+            var settings=LauncherSettings.Load(settingsPath);
+            Check(!settings.Values().ContainsKey("autoNetworkRecording") && settings.AllowUpdates,"Legacy recording consent is inert, manual updates still available");
+            var ui=new LauncherUI(settings,settingsPath);
+            var page=ui.Snapshot(3,new List<Instance>());
             var field=typeof(LauncherUI).GetField("networkMonitor",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
-            ui.ApplyRecordingPreference();
-            Check(toggle.IsChecked==false && field.GetValue(ui)==null,"First launch does not open the recorder");
-            toggle.IsChecked=true;toggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
-            monitor=(NetworkMonitorWindow)field.GetValue(ui);
-            WaitForMonitor(()=>monitor!=null && monitor.Recording,"Saving the real setting starts recording without opening a window");
-            var persisted=LauncherSettings.Load(settingsPath);
-            Check(persisted.AutoNetworkRecording && !persisted.ExportJson().Contains("autoNetworkRecording"),"Consent persists locally and stays out of settings exports");
+            Check(field.GetValue(ui)==null && !Children(page).OfType<CheckBox>().Any(b=>AutomationProperties.GetName(b)=="打开 Claude Master 时自动记录"),"Settings cannot start a hidden recorder");
             byte[] imported=System.Text.Encoding.UTF8.GetBytes("{\"version\":1,\"settings\":{\"autoNetworkRecording\":true}}");
-            Check(!new LauncherSettings().Import(imported).AutoNetworkRecording,"Import cannot grant recording consent");
-            var pauseButton=Children(ui.Snapshot(3,new List<Instance>())).OfType<Button>().Single(b=>Equals(b.Content,"暂停本次"));
-            Check(pauseButton.IsEnabled,"Settings shows an active session");
-            pauseButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            WaitForMonitor(()=>!monitor.Recording && !pauseButton.IsEnabled && LauncherSettings.Load(settingsPath).AutoNetworkRecording,
-                "Settings pause stops this session while preserving the requested next startup");
-            toggle.IsChecked=false;toggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
-            WaitForMonitor(()=>!monitor.Recording && !LauncherSettings.Load(settingsPath).AutoNetworkRecording,"Disabling the real setting stops and persists");
+            Check(!new LauncherSettings().Import(imported).ExportJson().Contains("autoNetworkRecording"),"Import cannot grant recording consent");
         } finally {
             if (monitor != null) monitor.Finish();
             parent.Close();
@@ -520,35 +564,24 @@ public static class LauncherTests {
         string[] installations = Core.InstallationCandidates(local, @"C:\Program Files", @"C:\Program Files (x86)");
         Check(installations.Contains(@"C:\Program Files\Claude\Claude.exe"), "Program Files installation missing");
         Check(installations.Contains(@"C:\Program Files (x86)\Claude\Claude.exe"), "Program Files x86 installation missing");
-        foreach (string path in installations.Where(p => !p.EndsWith("claude-desktop.exe"))) Check(Core.IsDesktop(path), "Discovered install cannot be recognized on restart");
+        Check(!installations.Any(s => s.EndsWith("claude-desktop.exe", StringComparison.OrdinalIgnoreCase)), "Never dispatch via a Windows execution alias");
+        foreach (string path in installations) Check(Core.IsDesktop(path), "Discovered install cannot be recognized on restart");
+        bool ambiguous=false;
+        try { Core.FindExecutable(new List<Instance>{ new Instance{KnownDesktop=true,Executable="old"},new Instance{KnownDesktop=true,Executable="new"} }); }
+        catch(InvalidOperationException){ ambiguous=true; }
+        Check(ambiguous, "No executable fallback across a package transition");
         Check(Core.IsDesktop(@"C:\Users\Customer\AppData\Local\AnthropicClaude\app-1.2.3\Claude.exe"), "Versioned installation not recognized");
         SelfTest.Run();
         TestSharedClaudeReads();
         DeletionTests.Run(Check);
         TestLaunches();
         UpdateTests.Run(Check);
-        using (var watch = new ProcessWatch()) {
-            var info = new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "--exit-test-probe") { UseShellExecute=false, CreateNoWindow=true };
-            using (var child = System.Diagnostics.Process.Start(info)) {
-                var birth=child.StartTime.ToUniversalTime();
-                watch.Refresh(new[] { new Instance { Number=1, ProcessId=child.Id, Started=birth.AddSeconds(-1) },
-                    new Instance { Number=10, ProcessId=child.Id, Started=birth } });
-                Check(child.WaitForExit(5000), "Exit probe did not finish");
-                bool recorded=false;
-                for(int attempt=0;attempt<40;attempt++) {
-                    try { recorded=File.ReadLines(Diagnostics.CurrentFile).Any(line=>line.Contains("account_process_exit") && line.Contains("slot=10; pid="+child.Id+"; started="+birth.ToString("o")) && line.Contains("exitCode=17")); } catch(IOException) { }
-                    if(recorded) break;
-                    System.Threading.Thread.Sleep(50);
-                }
-                Check(recorded, "Process exit code was not logged");
-                Check(watch.ExitSummary(new Instance { Number=10, ProcessId=child.Id, Started=birth }).Contains("退出码 17") &&
-                    watch.ExitSummary(new Instance { Number=1, ProcessId=child.Id, Started=birth.AddSeconds(-1) })=="未核实退出",
-                    "Export uses the original exit handle and rejects a reused PID");
-            }
-        }
+        Check(typeof(Instance).Assembly.GetType("ClaudeLauncher.ProcessWatch")==null, "No process exit listener in the host");
+        Check(!typeof(Instance).Assembly.GetReferencedAssemblies().Any(a=>a.Name=="UIAutomationClient"), "No external UI automation client in the host");
         // 构造原生界面以验证 XAML 和控件，测试不显示窗口、不启动 Claude。
         new System.Windows.Application();
         TestWindowFrame();
+        TestPrivacyCheck();
         TestNetworkMonitor();
         TestStalledPipe();
         TestRecordFileGrant();
@@ -564,9 +597,9 @@ public static class LauncherTests {
         var cancel = controls.OfType<Button>().Single(b => b.IsCancel);
         Check(cancel.IsDefault && !confirm.IsDefault, "Enter must default to cancel");
         Check(controls.OfType<TextBox>().Single().IsReadOnly, "Deletion paths must be read-only");
-        // 四个页面以合成状态渲染，不扫描真实进程。
+        // 所有页面以合成状态渲染，不扫描真实进程。
         var state = new List<Instance> { new Instance { Number=1, ProcessId=111 }, new Instance { Number=2, ProcessId=222 } };
-        for (int page = 0; page < 4; page++) {
+        for (int page = 0; page < LauncherSettings.Pages.Length; page++) {
             var pageRoot = ui.Snapshot(page, state);
             pageRoot.Measure(new Size(1080, 720)); pageRoot.Arrange(new Rect(0, 0, 1080, 720));
             Check(pageRoot.ActualWidth == 1080, "Page layout failed");
@@ -607,6 +640,16 @@ public static class LauncherTests {
         Check(ProxyCheck.LoopbackAddress("127.0.0.2").ToString() == "127.0.0.2", "Actual loopback retained");
         foreach (string bad in new[] { "127.evil", "127.1", "2130706433", "[127.0.0.1]", "127.00.0.1", "[::1", "8.8.8.8" }) Check(ProxyCheck.LoopbackAddress(bad) == null, "Strict loopback: " + bad);
         Check(ProxyCheck.IsLoopback("[::1]") && ProxyCheck.IsLoopback("localhost"), "IPv6 and localhost");
+        var endpoints = new[] { new System.Net.IPEndPoint(System.Net.IPAddress.Parse("127.0.0.2"), 7890),
+            new System.Net.IPEndPoint(System.Net.IPAddress.Any, 7891), new System.Net.IPEndPoint(System.Net.IPAddress.IPv6Any, 7892) };
+        Check(ProxyCheck.IsListening(ProxyCheck.LoopbackAddress("127.0.0.2"),7890,endpoints) &&
+            !ProxyCheck.IsListening(System.Net.IPAddress.Loopback,7890,endpoints),"Listener must match the configured IP and port");
+        Check(ProxyCheck.IsListening(System.Net.IPAddress.Loopback,7891,endpoints) &&
+            !ProxyCheck.IsListening(System.Net.IPAddress.IPv6Loopback,7891,endpoints) &&
+            ProxyCheck.IsListening(System.Net.IPAddress.IPv6Loopback,7892,endpoints),"Wildcard listeners only apply in the same address family");
+        Check(!ProxyCheck.IsListening(null,7891,endpoints) && !ProxyCheck.IsListening(System.Net.IPAddress.Loopback,7893,endpoints)
+            && typeof(ProxyCheck).GetMethod("LoopbackPortOpen", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)==null,
+            "Unknown and absent listeners never trigger a connection attempt");
         Check(ProxyCheck.ProxyApplications(new[] { "v2rayN", "Hiddify", "Claude", "fake-clash" }).Length == 2, "Process names only");
         TestNewFeatures();
         SyncTests.Run();
@@ -632,25 +675,11 @@ public static class LauncherTests {
             var alerts = new LauncherUI(new LauncherSettings(), preferences); alerts.Snapshot(0, new List<Instance>());
             var high = new UsageMetric { Percent = 80, Reset = "reset-A", Observed = DateTime.Now };
             var alertFlags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-            // 另一个低用量账号也不推荐：提醒只说明本账号，不出现切换。
-            ((Dictionary<int, UsageRecord>)typeof(LauncherUI).GetField("savedUsage", alertFlags).GetValue(alerts))[5] = new UsageRecord { Status = UsageInterface.Observed, FiveHour = new UsageMetric { Percent = 3, Reset = "" } };
-            Check(alerts.ObserveUsageAlert(2, high), "Threshold alerts once");
-            string alertText = ((TextBlock)typeof(LauncherUI).GetField("message", alertFlags).GetValue(alerts)).Text;
-            Check(alertText == "账号 02 五小时已用 80%（提醒阈值 80%）。" && !alertText.Contains("切换") && !alertText.Contains("05"), "Usage alert only reminds: " + alertText);
+            Check(typeof(LauncherUI).GetMethod("ObserveUsageAlert",alertFlags)==null,"No old threshold alert or account recommendation");
             var alertCards = (System.Collections.IDictionary)typeof(LauncherUI).GetField("cards", alertFlags).GetValue(alerts);
             Check(alertCards.Values.Cast<object>().All(c => !Children((DependencyObject)c.GetType().GetField("Root").GetValue(c)).OfType<Button>().Any(b => (b.Content as string ?? "").Contains("切换"))), "Cards have no switch button");
-            int alertLanguage = Appearance.Language; Appearance.Language = 1;
-            try { Check(Appearance.Text(alertText) == "Account 02 has used 80% of its 5-hour limit (reminder at 80%).", "Usage alert English: " + Appearance.Text(alertText)); }
-            finally { Appearance.Language = alertLanguage; }
-            ((Dictionary<int, UsageRecord>)typeof(LauncherUI).GetField("savedUsage", alertFlags).GetValue(alerts)).Remove(5);
-            Check(!alerts.ObserveUsageAlert(2, high), "Same reset deduped");
-            var restarted = new LauncherUI(new LauncherSettings(), preferences); restarted.Snapshot(0, new List<Instance>());
-            Check(!restarted.ObserveUsageAlert(2, high), "Alert state survives restart");
-            Check(!restarted.ObserveUsageAlert(2, new UsageMetric { Percent = 79, Reset = "reset-A" }) && restarted.ObserveUsageAlert(2, high), "Below threshold rearms");
-            var disabled = new LauncherUI(new LauncherSettings { UsageAlert = 0 }, preferences); disabled.Snapshot(0, new List<Instance>());
-            Check(!disabled.ObserveUsageAlert(3, high), "Disabled alert");
             var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-            var cached = (Dictionary<int, UsageRecord>)typeof(LauncherUI).GetField("savedUsage", flags).GetValue(alerts);
+            var cached = (Dictionary<int, UsageRecord>)typeof(LauncherUI).GetField("usage", flags).GetValue(alerts);
             cached[2] = new UsageRecord { Status = UsageInterface.Observed, Identity = "old", FiveHour = high };
             var oldSnapshot = alerts.Snapshot(0, new List<Instance>());
             typeof(LauncherUI).GetField("snapshotMode", flags).SetValue(alerts, false);
@@ -667,6 +696,44 @@ public static class LauncherTests {
             var restored = new LauncherUI(new LauncherSettings { RememberPage = true }, preferences);
             Check((int)typeof(LauncherUI).GetField("page", flags).GetValue(restored) == 1, "Remembered accounts page opens recent sessions");
             Check(typeof(LauncherUI).GetField("recentSessions", flags).GetValue(restored) == null && ((Button)typeof(LauncherUI).GetField("recentLoad", flags).GetValue(restored)).Visibility == Visibility.Visible, "Restoring to recent sessions reads nothing and offers the load button");
+            int reads=0;
+            restored.PrivacyProvider=()=>{ reads++; return System.Threading.Tasks.Task.FromResult(new PrivacySnapshot { Partial=true }); };
+            var nav=(Button[])typeof(LauncherUI).GetField("nav",flags).GetValue(restored);
+            var pages=(Grid[])typeof(LauncherUI).GetField("pages",flags).GetValue(restored);
+            var tab=nav[LauncherUI.NetworkPage];
+            Check(AutomationProperties.GetName(tab)=="网络检测" && Canvas.GetTop(nav[4])<Canvas.GetTop(tab) &&
+                Canvas.GetTop(tab)<Canvas.GetTop(nav[2]),"Network check is between Projects and Logs");
+            tab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var network=pages[LauncherUI.NetworkPage];
+            var run=Children(network).OfType<Button>().Single(b=>AutomationProperties.GetAutomationId(b)=="PrivacyCheck");
+            Check(network.Visibility==Visibility.Visible && pages[2].Visibility==Visibility.Collapsed && reads==0 &&
+                (string)run.Content=="开始检测" && Children(network).OfType<Button>().Any(b=>AutomationProperties.GetAutomationId(b)=="NetworkRecords"),
+                "The network page opens on demand with separate check and recording buttons");
+            Check(LauncherSettings.ReadLastPage(Path.Combine(root,"last-page"))=="network","The selected network page is remembered");
+            run.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(reads==1 && (string)run.Content=="重新检测" && Children(network).OfType<TextBlock>().Any(b=>b.Text=="公网出口 IP") &&
+                typeof(LauncherUI).GetField("networkMonitor",flags).GetValue(restored)==null &&
+                typeof(LauncherUI).GetField("privacyWindow",flags).GetValue(restored)==null,"One check renders inline without a dialog or recorder");
+            nav[2].RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); tab.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(reads==1 && (string)run.Content=="重新检测","Switching pages neither refreshes nor discards the snapshot");
+            int oldTheme=Appearance.Theme;
+            try {
+                Appearance.Theme=2; Appearance.Refresh();
+                var view=(PrivacyView)typeof(LauncherUI).GetField("networkCheck",flags).GetValue(restored);
+                view.RefreshTheme();
+                Check(reads==1 && Children(view).OfType<TextBlock>().Any(b=>b.Text=="公网出口 IP"),"Theme change keeps results without rereading the network");
+            } finally { Appearance.Theme=oldTheme; Appearance.Refresh(); }
+            run.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(reads==2,"Explicit refresh triggers one more check");
+            var restoredNetwork=new LauncherUI(new LauncherSettings { RememberPage=true },preferences);
+            Check((int)typeof(LauncherUI).GetField("page",flags).GetValue(restoredNetwork)==LauncherUI.NetworkPage &&
+                (string)((PrivacyView)typeof(LauncherUI).GetField("networkCheck",flags).GetValue(restoredNetwork)).Refresh.Content=="开始检测" &&
+                typeof(LauncherUI).GetField("networkMonitor",flags).GetValue(restoredNetwork)==null,"Network page restoration has no snapshot or recorder");
+            var networkSettings=new LauncherSettings { StartPage="network" };
+            Check(new LauncherSettings().Import(System.Text.Encoding.UTF8.GetBytes(networkSettings.ExportJson())).StartPage=="network","Network startup page survives settings export and import");
+            var startsHere=new LauncherUI(networkSettings,preferences);
+            Check((int)typeof(LauncherUI).GetField("page",flags).GetValue(startsHere)==LauncherUI.NetworkPage &&
+                typeof(LauncherUI).GetField("networkMonitor",flags).GetValue(startsHere)==null,"Network startup page opens without a recorder");
             File.Delete(Path.Combine(root, "last-page"));
             string file = Path.Combine(root, "CLAUDE.md");
             Check(Handoff.Append(root) && File.ReadAllText(file) == Handoff.Rule, "Handoff creates exact rule");
@@ -748,6 +815,8 @@ public static class LauncherTests {
         Check(Updates.Requests == before, "Update check must not run while disabled");
         click(toggle("允许检查 GitHub 更新"));
         Check(LauncherSettings.Load(settingsFile).AllowUpdates, "Updates switch must save immediately");
+        check().Wait();
+        Check(Updates.Requests == before, "Old update preference never authorizes a background request");
         click(toggle("允许检查 GitHub 更新"));
         Check(!LauncherSettings.Load(settingsFile).AllowUpdates, "Updates must be off again");
         string diagnostics = ui.DiagnosticsText();
@@ -785,30 +854,23 @@ public static class LauncherTests {
         var page = ui.Snapshot(1, state);
         Check(Children(page).OfType<TextBlock>().Any(t => t.Text == "最近会话") && !Children(page).OfType<TextBlock>().Any(t => t.Text == "用量趋势"), "Recent sessions replaced the usage trend page");
         Check(!Children(page).OfType<Button>().Any(b => AutomationProperties.GetName(b) == "同步配置…" || AutomationProperties.GetName(b) == "复制选中路径"), "Old account actions are removed");
-        string nameFile = Path.Combine(Path.GetDirectoryName(settingsFile), "code-02.claude.json");
-        File.WriteAllText(nameFile, "{\"oauthAccount\":{\"displayName\":\"Eric\"}}");
-        ui.CodeNameFiles = n => n == 2 ? new[] { nameFile } : new string[0];
         Func<string, int> named = text => Children(ui.Snapshot(1, state)).OfType<TextBlock>().Count(t => t.Text == text);
-        Check(named("Eric · 02") == 1, "Local default name remains on the card");
+        Check(named("账号 02") == 1 && typeof(LauncherUI).GetField("CodeNameFiles",flags)==null,"No Claude configuration reads for display names");
         var aliases = (Dictionary<int, string>)typeof(LauncherUI).GetField("accountNames", flags).GetValue(ui);
         aliases[2] = "工作";
         Check(named("工作 · 02") == 1, "Existing aliases still display on the card");
         aliases.Remove(2);
-        File.WriteAllText(nameFile, "{\"oauthAccount\":{\"displayName\":\"Eric Wang\"}}");
-        Check(named("Eric Wang · 02") == 1, "Changed local name re-read");
-        File.Delete(nameFile);
-        Check(named("账号 02") == 1, "Missing local name falls back");
-        ui.CodeNameFiles = n => new string[0];
+        Check(named("账号 02") == 1, "Missing alias falls back to the slot number");
     }
     // SPEC 本地界面用量 [Windows]：卡片显示合成观察记录；关闭显示后清空并删除记录文件。不读取真实 Claude。
     static void TestUsageCards(LauncherUI ui, string settingsFile, List<Instance> state) {
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var page = ui.Snapshot(0, state);
         Func<IEnumerable<string>> texts = () => Children(page).OfType<TextBlock>().Select(t => t.Text).ToList();
-        Check(texts().Contains("—") && texts().Contains("待读取"), "Missing usage has an explicit placeholder");
+        Check(texts().Contains("—") && texts().Contains("无记录"), "Missing history is never advertised as live");
         DateTime at = DateTime.Now.AddMinutes(-1);
         ui.SetUsage(2, new UsageRecord { Status = UsageInterface.Observed, Weekly = new UsageMetric { Percent = 11, Reset = "周三19:00 重置", Observed = at } });
-        Check(texts().Contains("11%") && texts().Contains("5-hour") && texts().Contains("weekly") && texts().Any(t => System.Text.RegularExpressions.Regex.IsMatch(t, @"^\d+(?:d \d+h|h(?: \d+m)?|m)$")), "Quota titles and countdown remain English in the Chinese interface");
+        Check(texts().Contains("11%") && texts().Contains("5-hour") && texts().Contains("weekly") && texts().Contains("历史 " + at.ToString("MM-dd HH:mm")), "Values explicitly timestamped as historical");
         var cards = (System.Collections.IDictionary)typeof(LauncherUI).GetField("cards", flags).GetValue(ui);
         var values = (TextBlock[])cards[2].GetType().GetField("Values").GetValue(cards[2]);
         var illustration = (Border)cards[2].GetType().GetField("Artwork").GetValue(cards[2]);
@@ -827,9 +889,9 @@ public static class LauncherTests {
         Check(illustration.Opacity == 1 && values.All(v => v.Text == "—") && quotaAreas.All(q => q.Visibility == Visibility.Visible), "Missing metrics preserve artwork and show both placeholders");
         ui.SetUsage(2, new UsageRecord { Status = UsageInterface.Observed, Weekly = new UsageMetric { Percent = 11, Reset = "周三19:00 重置", Observed = at } });
         Check(illustration.Opacity == 1, "Receiving usage does not fade the full card");
-        Check(values[0].Text == "—" && (values[0].ToolTip as string).Contains("手动展开") && (values[1].ToolTip as string).Contains("周三19:00 重置") && (values[1].ToolTip as string).Contains("组织"), "Tooltip explains missing data, reset text and organization limit");
+        Check(values[0].Text == "—" && (values[1].ToolTip as string).Contains("已停止读取 Claude 界面"), "No tooltip encourages changing the official interface");
         ui.SetUsage(2, new UsageRecord { Status = UsageInterface.Observed, FiveHour = new UsageMetric { Percent = 0, Reset = UsageInterface.FiveHourEstimate, Observed = at } });
-        Check(values[0].Text == "≈0%" && texts().Contains("估算"), "Estimated zero must be visibly distinguished");
+        Check(values[0].Text == "≈0%" && texts().Any(t=>t.StartsWith("历史 ")), "Estimated zero distinguished from live data");
         Check(UsageInterface.QuotaColor(59.9) == "#3C8A68" && UsageInterface.QuotaColor(60) == "#B88619" && UsageInterface.QuotaColor(80) == "#B88619" && UsageInterface.QuotaColor(80.1) == "#C64D40", "Quota color boundaries");
         var observed = new DateTime(2026, 11, 4, 18, 0, 0);
         var metric = new UsageMetric { Observed = observed, Reset = "周三19:00 重置" };
@@ -850,7 +912,7 @@ public static class LauncherTests {
         string usageFile = Path.Combine(Path.GetDirectoryName(settingsFile), "usage-observations.json");
         File.WriteAllText(usageFile, "{}");
         var all = Children(ui.Snapshot(3, state)).ToArray();
-        var toggle = all.OfType<CheckBox>().Single(b => AutomationProperties.GetName(b) == "显示本地界面用量");
+        var toggle = all.OfType<CheckBox>().Single(b => AutomationProperties.GetName(b) == "显示历史用量");
         Check(toggle.IsChecked == true, "Usage display defaults on");
         typeof(System.Windows.Controls.Primitives.ButtonBase).GetMethod("OnClick", flags).Invoke(toggle, null);
         typeof(LauncherUI).GetMethod("SaveSettings", flags).Invoke(ui, null);

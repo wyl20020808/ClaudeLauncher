@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Compile Include="src\ClaudeLauncher.cs" />
+    <Compile Include="src\ProfileDeletion.cs" />
+    <Compile Include="src\Diagnostics.cs" />
+    <Compile Include="src\Updates.cs" />
+    <Compile Include="src\Usage.cs" />
+    <Compile Include="src\Settings.cs" />
+    <Compile Include="src\LocalFiles.cs" />
+    <Compile Include="src\ConfigSync.cs" />
+    <Compile Include="src\Projects.cs" />
+    <Compile Include="src\Appearance.cs" />
+    <Compile Include="src\DisplayNameReader.cs" />
+    <Compile Include="src\Handoff.cs" />
+    <Compile Include="src\ProxyCheck.cs" />
+    <Compile Include="src\PrivacyCheck.cs" />
+    <Compile Include="src\PrivacyView.cs" />
+    <Compile Include="src\SessionSync.cs" />
+    <Compile Include="src\Organization.cs" />
+    <Compile Include="src\SupportReport.cs" />
+    <Compile Include="src\SidebarGroups.cs" />
+    <Compile Include="src\Tutorial.cs" />
+    <Compile Include="src\Storage.cs" />
+    <Compile Include="src\SelfTest.cs" />
+    <Compile Include="src\LauncherUI.cs" />
+    <Compile Include="src\NetworkMonitorWindow.cs" />
+    <Compile Include="src\ObserverRecordFile.cs" />
+    <Compile Include="src\RestrictedObserverProcess.cs" />
+  </ItemGroup>
+</Project>

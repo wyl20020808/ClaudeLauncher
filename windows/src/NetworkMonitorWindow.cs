@@ -30,9 +30,8 @@ namespace ClaudeLauncher {
         readonly TextBlock state = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
         readonly TextBlock coverageGap = new TextBlock { TextWrapping=TextWrapping.Wrap, Visibility=Visibility.Collapsed };
         readonly TextBlock clock = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        readonly string inputsPath;
         readonly string recordBase;
-        internal static string RecordBaseOverride;
+        internal static string RecordBaseOverride = null; // 仅隔离测试指定临时记录目录。
         string sessionWriteId, reportWriteId;
         bool sessionGranted, reportGranted;
         readonly ComboBox account = new ComboBox(), hours = new ComboBox();
@@ -45,10 +44,12 @@ namespace ClaudeLauncher {
         RestrictedObserverProcess restrictedWorker;
         CommandPipe input;
         Microsoft.Win32.PowerModeChangedEventHandler power;
-        bool active, disposed, automatic, starting, stopping, restartAfterStop;
+        bool active, disposed, starting, stopping;
         long[] elapsed = new long[11];
         long monitorMs;
         internal bool Recording { get { return active; } }
+        internal Action CheckPrivacy;
+        internal PrivacyEvidence Privacy { get; private set; }
         internal int LaunchSession { get { return active && !stopping && !disposed ? session : -1; } }
         internal string Status { get { return coverageGap.Visibility==Visibility.Visible ? state.Text+" · "+coverageGap.Text : state.Text; } }
         internal event Action RecordingStateChanged;
@@ -77,9 +78,8 @@ namespace ClaudeLauncher {
         static TextBox ReadBox() {
             return new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(8) };
         }
-        public NetworkMonitorWindow(Window parent, Func<IEnumerable<Instance>> instances, Action<int,string,bool> notify, string inputsPath=null) {
+        public NetworkMonitorWindow(Window parent, Func<IEnumerable<Instance>> instances, Action<int,string,bool> notify) {
             this.instances = instances; this.notify = notify;
-            this.inputsPath=inputsPath;
             recordBase=RecordBaseOverride ?? KnownFolderPaths.Get(Environment.SpecialFolder.LocalApplicationData);
             Title = "Claude Master · " + Appearance.Text("网络记录"); Width = 760; Height = 650;
             MinWidth = 560; MinHeight = 490; WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -104,8 +104,9 @@ namespace ClaudeLauncher {
             AddField(evidence, "末跳网关的本机 conntrack 日志路径", gateway);
             form.Children.Add(new Expander { Header=Appearance.Text("已有网卡或末跳记录（可选）"), Content=evidence });
             var actions = new WrapPanel(); form.Children.Add(actions);
-            start = AddButton(actions, "开始记录", delegate { StartRecording(false); });
+            start = AddButton(actions, "开始记录", StartRecording);
             stop = AddButton(actions, "停止记录", Pause);
+            AddButton(actions, "隐私检测", delegate { if (CheckPrivacy!=null) CheckPrivacy(); });
             form.Children.Add(state); AutomationProperties.SetName(state, "网络记录状态");
             form.Children.Add(coverageGap); AutomationProperties.SetName(coverageGap,"当前监测缺口");
             form.Children.Add(clock); AutomationProperties.SetName(clock, "本次监测计时");
@@ -136,11 +137,17 @@ namespace ClaudeLauncher {
             };
             tabs.Items.Add(new TabItem { Header = Appearance.Text("报告预览"), Content = preview }); tabs.SelectedIndex = 0; layout.Children.Add(tabs);
             AutomationProperties.SetName(timeline, "实时网络记录"); AutomationProperties.SetName(report, "脱敏报告预览");
-            identities.Tick += delegate { if (active) SendRoots(); };
-            Closing += delegate(object sender,System.ComponentModel.CancelEventArgs e) {
-                if((active || starting || automatic) && !disposed){e.Cancel=true;Hide();Owner=null;}
+            identities.Tick += delegate { if (active && !stopping) SendRoots(); };
+            StateChanged += delegate { if (WindowState == WindowState.Minimized) Pause(); };
+            IsVisibleChanged += delegate { if (!IsVisible) Pause(); };
+            Closing += delegate { StopRecording("quit"); };
+            Closed += delegate {
+                disposed=true;
+                Privacy=null;
+                starting=stopping=false;
+                SetState(false, "已停止记录。");
+                Disconnect();
             };
-            Closed += delegate { disposed = true; identities.Stop(); StopPowerEvents(); Disconnect(); };
             ShowTime();
             SetState(false, "尚未记录。");
         }
@@ -148,38 +155,11 @@ namespace ClaudeLauncher {
             if(parent.IsLoaded && parent.IsVisible) Owner=parent;
             Show(); Activate();
         }
-        internal void Finish() { StopRecording("quit"); disposed=true; Close(); }
-        TextBox[] Inputs() { return new[]{source,ingress,nodes,trace,iface,gateway}; }
-        void RememberInputs() {
-            if(inputsPath==null)return;
-            try {
-                var values=Inputs().Select(box=>box.Text).ToArray();
-                var saved=json.Serialize(values);
-                if(File.Exists(inputsPath) ? LocalFiles.Read(inputsPath,65536)==saved : values.All(String.IsNullOrEmpty))return;
-                LauncherSettings.WriteAtomic(inputsPath,saved);
-            }
-            catch(Exception){Warn("本次记录已开始，未能保存下次使用的日志设置。");}
-        }
-        void LoadInputs() {
-            if(inputsPath==null || !File.Exists(inputsPath) || Inputs().Any(box=>box.Text.Length>0))return;
-            try {
-                string[] values=json.Deserialize<string[]>(LocalFiles.Read(inputsPath,65536));
-                var fields=Inputs();
-                if(values==null || values.Length!=fields.Length || values.Any(s=>s==null))throw new InvalidDataException();
-                for(int i=0;i<fields.Length;i++)fields[i].Text=values[i];
-            } catch(Exception){Warn("上次的日志设置不可读，本次只用系统证据。");}
-        }
-        internal void SetAutomatic(bool on) {
-            if(automatic==on)return;
-            automatic=on;
-            if(!on){StopRecording("disabled");return;}
-            if(stopping){restartAfterStop=true;return;}
-            if(active){RememberInputs();return;}
-            if(!starting){LoadInputs();StartRecording(true);}
-        }
+        internal void Finish() { if (!disposed) Close(); }
         internal void Pause() { StopRecording("pause"); }
         void StopRecording(string reason) {
-            restartAfterStop=false;
+            identities.Stop();
+            StopPowerEvents();
             sessionWriteId=null;
             if((active||starting) && !stopping){
                 stopping=true;stop.IsEnabled=false;Send(new {op="stop",reason});
@@ -197,14 +177,14 @@ namespace ClaudeLauncher {
             };
             deadline.Start();
         }
-        void StartRecording(bool fromSetting) {
-            if(active || starting || stopping || !EnsureWorker())return;
+        internal void StartRecording() {
+            if(disposed || active || starting || stopping || !EnsureWorker())return;
             starting=true; session++; lastValid=DateTimeOffset.MinValue;
             sessionWriteId=Guid.NewGuid().ToString("D");
             sessionGranted=false;
             SetState(false,"正在开启记录…"); start.IsEnabled=false; SendRoots();
             using(var master=Process.GetCurrentProcess())
-                Send(new { op="start", writeId=sessionWriteId, automatic=fromSetting, masterBornMs=new DateTimeOffset(master.StartTime).ToUnixTimeMilliseconds(),
+                Send(new { op="start", writeId=sessionWriteId, automatic=false, masterBornMs=new DateTimeOffset(master.StartTime).ToUnixTimeMilliseconds(),
                     log=source.Text, ingress=ingress.Text, nodes=nodes.Text, trace=trace.Text, @interface=iface.Text, gateway=gateway.Text });
         }
         void ShowTime() {
@@ -214,12 +194,15 @@ namespace ClaudeLauncher {
         static string Duration(long ms) {
             long s=ms/1000; return String.Format("{0:00}:{1:00}:{2:00}",s/3600,s/60%60,s%60);
         }
-        void Warn(string message){state.Text=Appearance.Text(message);if(RecordingStateChanged!=null)RecordingStateChanged();if(automatic)notify(0,state.Text,true);}
+        void Warn(string message){state.Text=Appearance.Text(message);if(RecordingStateChanged!=null)RecordingStateChanged();}
         string Interruption(string message) {
             return message+" · "+DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz")+
                 (lastValid==DateTimeOffset.MinValue ? " · 本次尚无有效采样凭据" : " · 最后有效采样 "+lastValid.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz"));
         }
-        void Failure(string message){sessionWriteId=reportWriteId=null;starting=stopping=restartAfterStop=false;message=Interruption(message);SetState(false,message);Warn(message);}
+        void Failure(string message){
+            if (Privacy!=null && active) Privacy.Gap=true;
+            sessionWriteId=reportWriteId=null;starting=stopping=false;message=Interruption(message);SetState(false,message);Warn(message);
+        }
         static void AddField(Panel panel,string label,TextBox box) {
             label=Appearance.Text(label);
             var text = new Label { Content = label, Target = box, Padding = new Thickness(0,3,0,3) }; panel.Children.Add(text);
@@ -392,7 +375,9 @@ namespace ClaudeLauncher {
             Send(new { op="write_file", scope=scope, writeId=id, fileName=handle==0?null:name, fileHandle=handle, failure=failure });
         }
         void SendRoots() {
-            var list=instances();
+            if (disposed || stopping || (!active && !starting)) return;
+            IEnumerable<Instance> list;
+            try { list=instances(); } catch (Exception) { list=null; }
             var confirmed=(list??Enumerable.Empty<Instance>()).Where(x=>x.Number>=1&&x.Number<=10)
                 .GroupBy(x=>x.Number).Where(g=>g.Count()==1).Select(g=>g.First()).Where(x=>x.KnownDesktop && x.Started!=DateTime.MinValue).ToArray();
             var values=confirmed.Select(x=>new {account=x.Number,pid=x.ProcessId,
@@ -422,14 +407,17 @@ namespace ClaudeLauncher {
             switch(type){
                 case "write_request":GrantRecordFile(d);break;
                 case "started":
+                    Privacy=new PrivacyEvidence { Gap=!d.ContainsKey("inputsOK") || !Object.Equals(d["inputsOK"],true) };
                     starting=false; elapsed=new long[11];monitorMs=0;ShowTime();
-                    SetState(true,text+" · "+Appearance.Text("关闭详情后继续记录。"));tabs.SelectedIndex=0;
-                    if(automatic && d.ContainsKey("inputsOK") && Convert.ToBoolean(d["inputsOK"]))RememberInputs();break;
+                    if (!stopping) { SetState(true,text+" · "+Appearance.Text("离开 Master、最小化或关闭详情即停止记录。"));tabs.SelectedIndex=0; }
+                    break;
                 case "stopped":
                     sessionWriteId=null;
                     starting=stopping=false;SetState(false,text);
-                    if(text.StartsWith("写入中断"))Warn(Interruption(text));
-                    if(restartAfterStop && automatic){restartAfterStop=false;StartRecording(true);}
+                    if(text.StartsWith("写入中断")) {
+                        if (Privacy!=null) Privacy.Gap=true;
+                        Warn(Interruption(text));
+                    }
                     break;
                 case "clock":
                     if(d.ContainsKey("lastValidMs") && Convert.ToInt64(d["lastValidMs"])>0)
@@ -445,6 +433,12 @@ namespace ClaudeLauncher {
                 case "saved":reportWriteId=null;state.Text=text;break;
                 case "event":case "alert":
                     object kind;
+                    if (Privacy!=null && active) {
+                        object signals;
+                        d.TryGetValue("signals",out signals);
+                        Privacy.Observe(d.ContainsKey("account")?Convert.ToInt32(d["account"]):0,
+                            d.ContainsKey("kind")?d["kind"] as string:null,signals);
+                    }
                     if(d.TryGetValue("kind",out kind) && (Object.Equals(kind,"监测覆盖不足") || Object.Equals(kind,"采集恢复"))) {
                         bool gap=Object.Equals(kind,"监测覆盖不足");
                         coverageGap.Text=gap?text:"";

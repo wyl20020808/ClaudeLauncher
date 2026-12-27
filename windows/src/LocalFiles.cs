@@ -48,12 +48,13 @@ namespace ClaudeLauncher {
         }
         internal static void AssertFixture() {
             if(FixtureRoot==null)throw new InvalidOperationException("No active fixture");
-            foreach(string p in new[]{Path.GetTempPath(),Core.Root,ProfileDeletion.Local,
+            string[] paths={Path.GetTempPath(),Core.Root,ProfileDeletion.Local,
                 Get(Environment.SpecialFolder.UserProfile),Diagnostics.DirectoryPath,LauncherSettings.DefaultPath,
                 LauncherSettings.LastPagePath,AccountNames.DefaultPath,LogStore.DefaultPath,UsageInterface.DefaultPath,
-                Updates.Cache,Storage.TaskTemp})
-                if(String.IsNullOrEmpty(p) || !Path.GetFullPath(p).StartsWith(FixtureRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("A native test write path is outside the fixture");
+                Updates.Cache,Storage.TaskTemp};
+            for(int i=0;i<paths.Length;i++)
+                if(String.IsNullOrEmpty(paths[i]) || !Path.GetFullPath(paths[i]).StartsWith(FixtureRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("A native test write path is outside the fixture (index " + i + ")");
         }
         internal static int RunTest(Func<int> run) {
             string path=Path.Combine(Path.GetTempPath(),"cm-"+Guid.NewGuid().ToString("N").Substring(0,12));

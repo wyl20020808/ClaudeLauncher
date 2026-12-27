@@ -16,6 +16,56 @@ internal static class SyncTests {
         var frame=new DispatcherFrame(); var timer=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(5) }; DateTime end=DateTime.UtcNow.AddSeconds(5);
         timer.Tick+=delegate { if(task.IsCompleted||DateTime.UtcNow>end) frame.Continue=false; }; timer.Start(); Dispatcher.PushFrame(frame); timer.Stop(); Check(task.IsCompleted,"asynchronous callback completed"); task.GetAwaiter().GetResult();
     }
+    // 只用隔离目录和合成身份。将旧的最短轮询间隔、所有自动开关都带入新版本。
+    static void PassiveModeChecks(string root, BindingFlags flags) {
+        string dir=Directory.CreateDirectory(Path.Combine(root,"passive")).FullName;
+        string path=Path.Combine(dir,"settings.json");
+        string old="{\"version\":1,\"autoNetworkRecording\":true,\"refreshInterval\":1,\"allowUpdates\":true,\"showUsage\":true,\"rememberPage\":true}";
+        File.WriteAllText(path,old);
+        File.WriteAllText(Path.Combine(dir,"initial-sync.json"),"{\"version\":1,\"accounts\":[3]}");
+        var files=Directory.GetFiles(dir).ToDictionary(f=>f,File.GetLastWriteTimeUtc);
+        int scans=0, folders=0, prompts=0, launches=0, checksStarted=0, windows=0, identities=0, requests=Updates.Requests;
+        var ui=new LauncherUI(LauncherSettings.Load(path),path);
+        var window=(System.Windows.Window)typeof(LauncherUI).GetField("window",flags).GetValue(ui);
+        var original=new Instance { Number=3, ProcessId=103, KnownDesktop=true, Started=new DateTime(2026,12,22,10,1,7,DateTimeKind.Utc),
+            Executable=@"C:\WindowsApps\Claude_19.39161.7.0_x64__fixture\app\Claude.exe" };
+        var replacement=new Instance { Number=1, ProcessId=201, ParentProcessId=901, ImplicitDefault=true, KnownDesktop=true,
+            Started=new DateTime(2026,12,23,0,12,19,DateTimeKind.Utc), Executable=@"C:\WindowsApps\Claude_19.56994.1.0_x64__fixture\app\Claude.exe" };
+        var row=original;
+        ui.ScanProvider=()=>{ scans++;return Task.FromResult(new List<Instance>{row}); };
+        ui.HasData=n=>{ folders++;return n==1 || n==3; };
+        ui.VerifyProcess=p=>{identities++;return false;};
+        ui.WindowFor=pid=>{windows++;return IntPtr.Zero;};
+        ui.ValidateStorage=n=>{checksStarted++;return Task.FromResult(0);};
+        ui.AskOverride=(title,detail,buttons,cancel,standard)=>{prompts++;return cancel;};
+        ui.LaunchProvider=(n,confirmed,risk,link,send)=>{launches++; throw new Exception("unexpected launch");};
+        window.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.FrameworkElement.LoadedEvent));
+        Action idle=()=>{
+            typeof(System.Windows.Window).GetMethod("OnActivated",flags).Invoke(window,new object[]{EventArgs.Empty});
+            foreach(int page in new[]{4,3,0})typeof(LauncherUI).GetMethod("ShowPage",flags).Invoke(ui,new object[]{page});
+            ui.TrayAccounts();
+            Pump(Task.Delay(1200));
+        };
+        idle();
+        Check(scans==0 && folders==0 && identities==0 && windows==0 && checksStarted==0,"No reads on load, activation, navigation, rendering or idle timer");
+        Check(Updates.Requests==requests && typeof(LauncherUI).GetField("networkMonitor",flags).GetValue(ui)==null,"No update or recorder on startup even with prior consent");
+        Check(Directory.GetFiles(dir).Length==files.Count && files.All(p=>File.GetLastWriteTimeUtc(p.Key)==p.Value) && File.ReadAllText(path)==old,"Restoring a window leaves saved files intact");
+        Check(Program.Main(new[]{"--usage-interface-check"})==2,"Obsolete diagnostic cannot read the UI or reopen Master");
+        var refresh=LauncherTests.Children(window).OfType<System.Windows.Controls.Button>().Single(b=>System.Windows.Automation.AutomationProperties.GetAutomationId(b)=="RefreshAccounts");
+        Action click=()=>refresh.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        click();
+        Check(scans==1 && folders==10,"Explicit refresh reads one snapshot");
+        row=replacement;
+        idle();
+        Check(scans==1 && folders==10 && identities==0 && windows==0,"External update is not observed in the background");
+        click();
+        var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);
+        Check(scans==2 && identities==1 && logs.Any(x=>x.Text.Contains("19.39161.7.0") && x.Text.Contains("原因未知")) &&
+            logs.Any(x=>x.Text.Contains("19.56994.1.0") && x.Text.Contains("未核实登录身份") && x.Text.Contains("未匹配本次 Master")),"Manual reload reports a version change without attributing it to a user or the launcher");
+        Check(launches==0 && prompts==0 && checksStarted==0 && windows==0 && Updates.Requests==requests,"External 03 disappearance and implicit 01 never trigger an action or a window query");
+        Check(!File.Exists(path+".accountLastUsed") && !File.Exists(Path.Combine(dir,"usage-observations.json")),"An observation is not a manual launch or usage update");
+        Console.WriteLine("PASS passive: idle scans=0 account reads=0 window reads=0 prompts=0 launches=0 network requests=0; manual snapshots=2");
+    }
     static void LaunchRaceChecks(string root,BindingFlags flags) {
         var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"cold-start.json"));
         var pair=new List<Instance> { new Instance {Number=2,ProcessId=202},new Instance {Number=3,ProcessId=303} };
@@ -84,11 +134,7 @@ internal static class SyncTests {
         ui.AskOverride=(title,detail,buttons,cancel,standard)=>{prompts++;return Array.IndexOf(buttons,"仍然启动");};
         ui.LaunchProvider=(n,confirmed,risk,link,send)=>{send();launches++;return new LaunchRecord {ProcessId=404};};
         ui.ScanProvider=()=>Task.FromResult(new List<Instance>());
-        string state=(string)typeof(LauncherUI).GetField("usagePath",flags).GetValue(ui)+".usageAlertState";
-        Directory.CreateDirectory(state);
-        Check(!ui.ObserveUsageAlert(2,new UsageMetric {Percent=100}) && prompts==0,"Failed reminder save never opens a modal dialog");
-        var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);
-        Check(logs.Any(x=>x.Text.Contains("用量提醒状态保存失败")),"Reminder failure remains visible in launcher logs");
+        Check(typeof(LauncherUI).GetMethod("ReadUsage",flags)==null && typeof(LauncherUI).GetMethod("SyncPopupWatches",flags)==null,"No usage requests or accessibility subscriptions");
 
         var wait=new TaskCompletionSource<int>();
         ui.ValidateStorage=n=>wait.Task;
@@ -115,14 +161,20 @@ internal static class SyncTests {
             };
             opening=click("window");
             Pump(arrived.Task);
-            ui.CancelPendingOpens();
+            typeof(System.Windows.Application).GetMethod("OnDeactivated",flags).Invoke(System.Windows.Application.Current,new object[]{EventArgs.Empty});
             proceed.Set();
             Pump(opening);
         }
-        Check(launches==0 && prompts==2,"Final dispatch gate rejects a dismissed request");
-        ui.LaunchProvider=normal;
+        Check(launches==0 && prompts==2,"Switching apps before dispatch invalidates the pending confirmation");
+        bool replayBlocked=false;
+        ui.LaunchProvider=(n,confirmed,risk,link,send)=>{
+            var result=normal(n,confirmed,risk,link,send);
+            try { send(); } catch(OperationCanceledException) { replayBlocked=true; }
+            return result;
+        };
         Pump(click("tray"));
         Check(launches==1 && prompts==3,"A fresh explicit tray request has its own confirmation");
+        Check(replayBlocked,"A second dispatch cannot reuse the same confirmation");
 
         string warning=null;
         ui.AskOverride=(title,detail,buttons,cancel,standard)=>{warning=title;return cancel;};
@@ -222,7 +274,6 @@ internal static class SyncTests {
     // 最近会话页（取代用量趋势页）：进入不读取、每页 10 条、显示全部、目标菜单。
     static void RecentPageChecks(string root,BindingFlags flags) {
         var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"recent-settings.json"));
-        ui.CodeNameFiles=n=>new string[0];
         ui.Snapshot(1,new List<Instance>{new Instance{Number=2,ProcessId=111}});
         Func<string,object> get=name=>typeof(LauncherUI).GetField(name,flags).GetValue(ui);
         Check(get("recentSessions")==null&&((System.Windows.Controls.Button)get("recentLoad")).Visibility==System.Windows.Visibility.Visible,"showing the page reads nothing and offers the load button");
@@ -330,7 +381,9 @@ internal static class SyncTests {
             Appearance.Language=1;Check(Appearance.Text("实例管理")!="实例管理","shared English dictionary");Check(Appearance.Text("unknown fallback")=="unknown fallback","missing English fallback");Appearance.Language=0;
             Appearance.Theme=1;var brush=Appearance.Brush("#FAF6F0");var light=brush.Color;Appearance.Theme=2;Appearance.Refresh();Check(brush.Color!=light,"live dark palette");Appearance.Theme=1;Appearance.Refresh();
             File.Delete(list);
-            File.WriteAllText(list,"{broken");Check(Projects.Load(list).Count==0&&!File.Exists(list)&&Directory.GetFiles(root,"projects.json.corrupt-*").Length==1,"corrupt project file retained");
+            File.WriteAllText(list,"{broken");
+            Reject(()=>Projects.Load(list),"unreadable project list is rejected");
+            Check(File.ReadAllText(list)=="{broken" && !Directory.GetFiles(root,"projects.json.corrupt-*").Any(),"corrupt project file is never renamed on read");
             var ui=new LauncherUI(new LauncherSettings(),Path.Combine(root,"ui-settings.json"));
             var flags=BindingFlags.NonPublic|BindingFlags.Instance;
             var logs=(List<LogEntry>)typeof(LauncherUI).GetField("logs",flags).GetValue(ui);logs.Clear();logs.Add(new LogEntry { At=DateTime.UtcNow,Time="fixture",Level="信息",Instance="系统",Text="fixture" });
@@ -355,6 +408,7 @@ internal static class SyncTests {
             var checking=(HashSet<int>)typeof(LauncherUI).GetField("checking",flags).GetValue(ui);Check(checking.Contains(2),"account stays occupied during final scan");
             var duplicate=(Task)open.Invoke(ui,new object[]{2,0,false,null,null});Check(duplicate.IsCompleted&&validations==1,"duplicate account operation rejected");
             typeof(LauncherUI).GetField("closed",flags).SetValue(ui,true);finalScan.SetResult(new List<Instance>());Pump(operation);Check(!checking.Contains(2),"account occupation released in finally");
+            PassiveModeChecks(root,flags);
             StorageRiskChecks(root,flags);
             LaunchRaceChecks(root,flags);
             HiddenWindowChecks(root,flags);
@@ -373,40 +427,22 @@ internal static class SyncTests {
             // 项目页表格：有效目录可打开，失效目录标为不可用。
             string pageRoot=Path.Combine(root,"project-page"),pageProject=Path.Combine(pageRoot,"页面项目");Directory.CreateDirectory(pageProject);
             Projects.Save(Path.Combine(pageRoot,"projects.json"),new[]{new LauncherUI.LocalProject{Path=pageProject,Name="页面项目",LastAccount=2},new LauncherUI.LocalProject{Path=Path.Combine(pageRoot,"missing"),Name="失效项目",Group="工作"}});
-            var pageUi=new LauncherUI(new LauncherSettings(),Path.Combine(pageRoot,"settings.json"));var pageAll=LauncherTests.Children(pageUi.Snapshot(4,new List<Instance>())).ToList();var pageTexts=pageAll.OfType<System.Windows.Controls.TextBlock>().Select(t=>t.Text).ToList();
+            var pageUi=new LauncherUI(new LauncherSettings(),Path.Combine(pageRoot,"settings.json"));
+            var view=pageUi.Snapshot(4,new List<Instance>());
+            var pageAll=LauncherTests.Children(view).ToList();
+            Check(pageAll.OfType<System.Windows.Controls.TextBlock>().Count(t=>t.Text=="未检查")==2,"No project directory reads while restoring a page");
+            pageAll.OfType<System.Windows.Controls.Button>().Single(control=>System.Windows.Automation.AutomationProperties.GetName(control)=="刷新状态")
+                .RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            pageAll=LauncherTests.Children(view).ToList();
+            var pageTexts=pageAll.OfType<System.Windows.Controls.TextBlock>().Select(t=>t.Text).ToList();
             foreach(string text in new[]{"名称","分组","路径","状态","上次账号","操作","页面项目","失效项目","未分组","工作","正常","不可用","账号 02","未使用","共 2 个项目"}) Check(pageTexts.Contains(text),"project page shows "+text);
             var openButtons=pageAll.OfType<System.Windows.Controls.Button>().Where(item=>"打开".Equals(item.Content)&&System.Windows.Automation.AutomationProperties.GetName(item).StartsWith("选择账号打开项目：")).ToList();
             Check(openButtons.Count==2&&openButtons.Count(item=>item.IsEnabled)==1,"only a usable project can be opened");
-            // 手动展开用量弹窗：面板晚到时重读，读到两项即停；取整差异不算矛盾；漏掉关闭通知后仍能再次触发。
-            var watch=new PopupWatch();var usageButton=new[]{1,2};Check(watch.Accept(usageButton,true)&&!watch.Accept(usageButton,true),"duplicate expansion ignored");watch.DuplicateWindow=TimeSpan.Zero;Check(watch.Accept(usageButton,true),"expansion after a missed close is read again");
+            // 历史用量只验证合成树，不注册外部订阅。
             Func<double,UsageNode> usagePage=week=>new UsageNode{Type="Document",Url="https://claude.ai/epitaxy",Children={new UsageNode{Type="Button",Name="用量：每周 · 所有模型：53%周二18:00 重置",Expandable=true},new UsageNode{Type="Window",Children={new UsageNode{Type="Hyperlink",Url="https://claude.ai/settings/usage"},new UsageNode{Type="ProgressBar",Name="5 小时限额",Range=21},new UsageNode{Type="ProgressBar",Name="每周 · 所有模型",Range=week}}}}};
             var rounded=UsageInterface.ReadSynthetic(usagePage(52.6),5);Check(rounded.Status==UsageInterface.Observed&&rounded.FiveHour.Percent==21,"panel value rounded by the button is consistent");
             Check(UsageInterface.ReadSynthetic(usagePage(50),5).Status=="界面数据待核对","panel that disagrees is still refused");
-            Directory.CreateDirectory(Path.Combine(root,"popup"));var popupUi=new LauncherUI(new LauncherSettings(),Path.Combine(root,"popup","settings.json"));
-            var popupState=new List<Instance>{new Instance{Number=9,ProcessId=4321}};popupUi.ScanProvider=()=>Task.FromResult(popupState);
-            typeof(LauncherUI).GetField("instances",flags).SetValue(popupUi,popupState);typeof(LauncherUI).GetField("healthy",flags).SetValue(popupUi,true);
-            var weekOnly=new UsageRecord{Status=UsageInterface.Observed,Weekly=new UsageMetric{Percent=53,Reset=""}};var bothRead=new UsageRecord{Status=UsageInterface.Observed,FiveHour=new UsageMetric{Percent=21,Reset=""},Weekly=new UsageMetric{Percent=53,Reset=""}};
-            int panelReads=0;popupUi.UsageReader=(pid,identity)=>++panelReads==1?weekOnly:bothRead;
-            var expanded=typeof(LauncherUI).GetMethod("ReadExpandedUsage",flags);Pump((Task)expanded.Invoke(popupUi,new object[]{4321}));
-            var popupUsage=(Dictionary<int,UsageRecord>)typeof(LauncherUI).GetField("usage",flags).GetValue(popupUi);
-            Check(panelReads==2&&popupUsage[9].FiveHour.Percent==21,"late panel is read on retry");
-            panelReads=0;popupUi.UsageReader=(pid,identity)=>{ panelReads++;return weekOnly; };Pump((Task)expanded.Invoke(popupUi,new object[]{4321}));
-            Check(panelReads==5&&popupUsage[9].FiveHour.Percent==21,"retries are bounded and keep the last five-hour value");
-            // 两个账号同时展开时，先成功的账号不能取消另一个账号的重试。
-            popupState.Add(new Instance{Number=8,ProcessId=4322}); int firstReads=0,secondReads=0;
-            popupUi.UsageReader=(pid,identity)=>pid==4321 ? (++firstReads==1?weekOnly:bothRead) : (++secondReads==1?bothRead:weekOnly);
-            Pump(Task.WhenAll((Task)expanded.Invoke(popupUi,new object[]{4321}),(Task)expanded.Invoke(popupUi,new object[]{4322})));
-            Check(firstReads==2&&secondReads==1&&popupUsage[9].FiveHour.Percent==21,"popup completion belongs to the requested PID only");
-            // 挂起中的同一 PID 展开合并；排队期间不消耗重试次数。
-            var gate=(System.Threading.SemaphoreSlim)typeof(LauncherUI).GetField("usageReadGate",flags).GetValue(popupUi);
-            gate.Wait(); panelReads=0; popupUi.UsageReader=(pid,identity)=>++panelReads==1?weekOnly:bothRead;
-            Task queued=(Task)expanded.Invoke(popupUi,new object[]{4321});
-            Task duplicateExpansion=(Task)expanded.Invoke(popupUi,new object[]{4321});
-            Pump(Task.Delay(1900)); Check(!queued.IsCompleted&&duplicateExpansion.IsCompleted&&panelReads==0,"queued reads await the gate and duplicate notifications coalesce");
-            gate.Release(); Pump(queued); Check(panelReads==2,"a queued expansion retains its retries");
-            gate.Wait(); panelReads=0; Task cancelled=(Task)expanded.Invoke(popupUi,new object[]{4321});
-            typeof(LauncherUI).GetMethod("ClearUsage",flags).Invoke(popupUi,null); gate.Release(); Pump(cancelled);
-            Check(panelReads==0,"clearing usage invalidates queued reads");
+            Check(typeof(LauncherUI).GetMethod("ReadExpandedUsage", flags)==null && typeof(UsageInterface).GetMethod("ReadProcess")==null,"Popup events cannot read external windows");
             string aliasRoaming=Path.Combine(root,"alias","Roaming"),aliasLocal=Path.Combine(root,"alias","Local");
             string[] aliasPaths=ProfileDeletion.Candidates(9,aliasRoaming,aliasLocal);foreach(string path in aliasPaths) Directory.CreateDirectory(path);
             int recycled=0;int done=ProfileDeletion.Execute(9,aliasRoaming,aliasLocal,aliasPaths,()=>{},path=>{ recycled++;foreach(string each in aliasPaths) Directory.Delete(each,true); });

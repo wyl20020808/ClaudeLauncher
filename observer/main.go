@@ -43,18 +43,19 @@ type command struct {
 	Born, MasterBornMS                                 int64
 }
 type reply struct {
-	Type        string  `json:"type"`
-	WriteID     string  `json:"writeId,omitempty"`
-	Scope       string  `json:"scope,omitempty"`
-	Text        string  `json:"text"`
-	Account     int     `json:"account,omitempty"`
-	Kind        string  `json:"kind,omitempty"`
-	Route       bool    `json:"route,omitempty"`
-	InputsOK    bool    `json:"inputsOK,omitempty"`
-	Request     int     `json:"request,omitempty"`
-	Elapsed     []int64 `json:"elapsed,omitempty"`
-	MonitorMS   int64   `json:"monitorMs"`
-	LastValidMS int64   `json:"lastValidMs,omitempty"`
+	Type        string   `json:"type"`
+	WriteID     string   `json:"writeId,omitempty"`
+	Scope       string   `json:"scope,omitempty"`
+	Text        string   `json:"text"`
+	Account     int      `json:"account,omitempty"`
+	Kind        string   `json:"kind,omitempty"`
+	Route       bool     `json:"route,omitempty"`
+	Signals     []string `json:"signals,omitempty"`
+	InputsOK    bool     `json:"inputsOK,omitempty"`
+	Request     int      `json:"request,omitempty"`
+	Elapsed     []int64  `json:"elapsed,omitempty"`
+	MonitorMS   int64    `json:"monitorMs"`
+	LastValidMS int64    `json:"lastValidMs,omitempty"`
 }
 type controller struct {
 	brokered       bool
@@ -79,6 +80,7 @@ type controller struct {
 	preview        string
 	account, hours int
 	notices        map[string]time.Time
+	firstExit      [11]string
 	attempts       map[string]launchAttempt
 	clashSource    string
 	clashState     string
@@ -130,7 +132,7 @@ func (c *controller) record(r entry) {
 			text = "启动 30 秒内的连接证据 · " + text
 		}
 	}
-	c.output(reply{Type: typ, Text: text, Account: r.Account, Kind: r.Kind, Route: route})
+	c.output(reply{Type: typ, Text: text, Account: r.Account, Kind: r.Kind, Route: route, Signals: c.privacySignals(r)})
 }
 func (c *controller) close() {
 	c.cancelWrite("report")
@@ -138,6 +140,7 @@ func (c *controller) close() {
 	c.releaseRecording()
 }
 func (c *controller) releaseRecording() {
+	c.firstExit = [11]string{}
 	c.trace.close()
 	c.trace = nil
 	c.gateway.close()

@@ -6,12 +6,11 @@ using System.Collections.Generic;
 using System.Web.Script.Serialization;
 namespace ClaudeLauncher {
     internal static class Projects {
-        internal static string LoadWarning;
         internal static string ValidatePath(string path) {
             if(String.IsNullOrWhiteSpace(path)||!Path.IsPathRooted(path)||path.StartsWith(@"\\")||path.IndexOf(':',2)>=0) throw new IOException("只支持绝对本地项目路径。");
             string full=Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
             if(full.Length==2 && full[1]==':') full+="\\";
-            if(!Directory.Exists(full)||new DriveInfo(Path.GetPathRoot(full)).DriveType==DriveType.Network) throw new IOException("项目目录不存在或不是本地目录。");
+            if(new DriveInfo(Path.GetPathRoot(full)).DriveType==DriveType.Network||!Directory.Exists(full)) throw new IOException("项目目录不存在或不是本地目录。");
             for(var parent=new DirectoryInfo(full);parent!=null;parent=parent.Parent) if((parent.Attributes&FileAttributes.ReparsePoint)!=0) throw new IOException("项目路径含重解析点。");
             var protectedPaths=Enumerable.Range(1,10).SelectMany(n=>ProfileDeletion.Candidates(n,Core.Root,ProfileDeletion.Local)).Concat(new[]{LauncherSettings.DataDirectory,AppDomain.CurrentDomain.BaseDirectory,Path.Combine(KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile),".claude")});
             if(full.Split('\\','/').Any(p=>p.Equals("ClaudeCodeConfig",StringComparison.OrdinalIgnoreCase)) || protectedPaths.Any(p=>Inside(full,p))) throw new IOException("不能添加账号、配置、启动器数据或安装目录。");
@@ -20,16 +19,9 @@ namespace ClaudeLauncher {
         internal static bool Inside(string path,string parent) { return String.Equals(path.TrimEnd('\\'),parent.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)||path.StartsWith(parent.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase); }
         internal static bool SensitiveRoot(string path) { return String.Equals(path.TrimEnd('\\'),Path.GetPathRoot(path).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)||String.Equals(path,KnownFolderPaths.Get(Environment.SpecialFolder.UserProfile),StringComparison.OrdinalIgnoreCase); }
         internal static List<LauncherUI.LocalProject> Load(string path) {
-            LoadWarning=null;
-            if(!File.Exists(path)) return new List<LauncherUI.LocalProject>();
-            string text=LocalFiles.Read(path,1024*1024);
-            try { return Parse(text); }
-            catch(NotSupportedException) { throw; }
-            catch(Exception error) {
-                using(var guard=new LocalFiles(Path.GetDirectoryName(path),false)) { LocalFiles.Validate(path,1024*1024); File.Move(path,path+".corrupt-"+Guid.NewGuid().ToString("N")); }
-                LoadWarning="损坏清单已改名保留："+error.Message;
-                return new List<LauncherUI.LocalProject>();
-            }
+            if (!File.Exists(path)) return new List<LauncherUI.LocalProject>();
+            // 打开或恢复 Master 只读清单，损坏时保留原件并由界面禁止写入。
+            return Parse(LocalFiles.Read(path, 1024*1024));
         }
         static List<LauncherUI.LocalProject> Parse(string text) {
             var root=new JavaScriptSerializer().DeserializeObject(text) as Dictionary<string,object>; object version,raw;

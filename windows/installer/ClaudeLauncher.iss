@@ -5,10 +5,10 @@
 ; （%APPDATA%\Claude-*、%LOCALAPPDATA%\Claude-Data、商店版 Packages 目录）或启动器日志/状态目录。
 
 #ifndef AppVersion
-  #define AppVersion "2.0.4"
+  #define AppVersion "2.0.5"
 #endif
 #ifndef FileVersion
-  #define FileVersion "2.0.4.0"
+  #define FileVersion "2.0.5.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\artifacts\bin\ClaudeLauncher.exe"
@@ -40,7 +40,7 @@ UninstallDisplayName=Claude Master
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-; 不通过 Restart Manager 请求关闭其他程序，只使用下方核对路径和 PID 的启动器退出流程。
+; 旧版 Master 未退出就中止，不通过 Restart Manager 或窗口消息关闭任何程序。
 CloseApplications=no
 RestartApplications=no
 
@@ -61,7 +61,7 @@ Name: "{group}\卸载 Claude Master"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Claude Master"; Filename: "{app}\ClaudeLauncher.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\ClaudeLauncher.exe"; Description: "{cm:LaunchProgram,Claude Master}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ClaudeLauncher.exe"; Description: "{cm:LaunchProgram,Claude Master}"; Flags: nowait postinstall skipifsilent unchecked
 ; 应用内更新的静默安装：完成后重新打开启动器。
 
 
@@ -72,65 +72,25 @@ Type: files; Name: "{app}\ClaudeLauncher.exe.new-*"
 Type: files; Name: "{app}\ClaudeLauncher.exe.failed-*.exe"
 
 [Code]
-// SPEC 更新与安装：已安装时先正常关闭启动器、静默卸载旧版，确认完成后再安装；失败则中止，旧版保持可用。
-// 只关闭启动器本身（按 PID 核对窗口后发送退出消息与 WM_CLOSE），不结束任何进程，不涉及 Claude。
+// 用户确认安装后，只等旧版 Master 自行退出。检测失败或超时均在卸载前中止。
 const
   AppKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E3C2B5A-4F1D-4C8E-9A61-2D5B8E0C6F14}_is1';
-  WM_CLOSE = $0010;
 
 var
   OldUninstaller, OldVersion, OldLocation: String;
 
-function FindWindowEx(Parent, After: HWND; ClassName: Longint; Title: String): HWND;
-  external 'FindWindowExW@user32.dll stdcall';
-function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: DWORD): DWORD;
-  external 'GetWindowThreadProcessId@user32.dll stdcall';
-function RegisterWindowMessage(Name: String): Cardinal;
-  external 'RegisterWindowMessageW@user32.dll stdcall';
-
-// 返回从旧安装目录运行的启动器 PID，形如 ",12,34,"；没有则为空。
-function RunningLauncherIds(): String;
+function LauncherRunning(): Boolean;
 var
   Locator, Service, Items: Variant;
-  I: Integer;
   Path: String;
 begin
-  Result := '';
   Path := AddBackslash(OldLocation) + 'ClaudeLauncher.exe';
   StringChangeEx(Path, '\', '\\', True);
   StringChangeEx(Path, '''', '\''', True);
   Locator := CreateOleObject('WbemScripting.SWbemLocator');
   Service := Locator.ConnectServer('.', 'root\CIMV2');
   Items := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE ExecutablePath = ''' + Path + '''');
-  for I := 0 to Items.Count - 1 do
-    Result := Result + ',' + IntToStr(Items.ItemIndex(I).ProcessId);
-  if Result <> '' then Result := Result + ',';
-end;
-
-// 新版启动器关闭窗口只会隐藏到通知区域，需发送专用退出消息；同时发 WM_CLOSE 兼容旧版本。
-procedure CloseWindowsWithTitle(Ids, LauncherTitle: String);
-var
-  Wnd: HWND;
-  Pid: DWORD;
-  ExitMessage: Cardinal;
-begin
-  ExitMessage := RegisterWindowMessage('ClaudeMultiLauncher.Exit');
-  Wnd := FindWindowEx(0, 0, 0, LauncherTitle);
-  while Wnd <> 0 do begin
-    Pid := 0;
-    GetWindowThreadProcessId(Wnd, Pid);
-    if Pos(',' + IntToStr(Pid) + ',', Ids) > 0 then begin
-      PostMessage(Wnd, ExitMessage, 0, 0);
-      PostMessage(Wnd, WM_CLOSE, 0, 0);
-    end;
-    Wnd := FindWindowEx(0, Wnd, 0, LauncherTitle);
-  end;
-end;
-
-procedure CloseLauncherWindows(Ids: String);
-begin
-  CloseWindowsWithTitle(Ids, 'Claude Master');
-  CloseWindowsWithTitle(Ids, 'Claude 多开启动器');
+  Result := Items.Count > 0;
 end;
 
 function RelaunchRequested(): Boolean;
@@ -152,24 +112,19 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Ids: String;
   I, Code: Integer;
 begin
   Result := '';
   if OldUninstaller = '' then Exit;
   if OldLocation <> '' then begin
     try
-      Ids := RunningLauncherIds();
-      if Ids <> '' then begin
-        CloseLauncherWindows(Ids);
-        for I := 1 to 50 do begin
-          if RunningLauncherIds() = '' then Break;
-          Sleep(200);
-        end;
-        if RunningLauncherIds() <> '' then begin
-          Result := '无法正常关闭正在运行的 Claude 多开启动器（可能有删除操作未完成）。请手动关闭启动器后重试。已中止安装，旧版仍可使用，Claude 不受影响。';
-          Exit;
-        end;
+      for I := 1 to 50 do begin
+        if not LauncherRunning() then Break;
+        Sleep(200);
+      end;
+      if LauncherRunning() then begin
+        Result := '旧版 Master 仍在运行，安装已中止。请从托盘手动退出 Master 后再试，无需退出 Claude。';
+        Exit;
       end;
     except
       Result := '无法检查启动器是否正在运行：' + GetExceptionMessage + '。已中止安装，旧版仍可使用。';

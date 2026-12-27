@@ -6,9 +6,10 @@ The launcher manages several Claude accounts on one Windows PC. This guide cover
 
 ![Instances page: one card per account](guide-instances.en.jpg)
 
-- **Start**: when an account isn't running, click anywhere on its card. The launcher checks your local network setup first and opens Claude after you confirm.
+- Click **Refresh** to see an account snapshot. There is no background refresh. A default directory appears as 01 and does not identify the signed-in user.
+- To start a stopped account, click its card, check the number and confirm. Master reads local proxy settings and listening ports without testing connections.
 - **Running accounts** stay in their current windows. Open them yourself from the taskbar or the Claude tray icon.
-- **Create**: click + New instance at the top right. The launcher creates the next free account, up to 10. Then sign in yourself in the Claude window that opens.
+- Click **+ New instance** and confirm the next free number to create an account, up to 10. Sign in yourself in the Claude window that opens.
 - **Recent**: Recent sessions in the sidebar lists recently changed sessions from every account, and each row can sync to another account.
 
 Each account keeps its own sign-in and sessions. Quitting the launcher doesn't quit Claude.
@@ -43,6 +44,11 @@ Any Claude version works. If the target account's session records change format,
 - Each row shows the title, account, project and time. A synced session is listed once, as its newest copy; the row says which other accounts are synced or hold an older version.
 - Click Sync to… on a row and pick a target account to open the same preview as the sync window. Nothing is written until you confirm. The source, accounts already up to date and running accounts can't be picked.
 - The page only reads when you open it or click Refresh, reads the same fields as the sync window, and keeps nothing on disk. When the launcher reopens on this page it doesn't read on its own; it shows Load recent sessions.
+
+## Network check
+
+- Select Network check in the sidebar, then Run check to inspect DNS, IPv6, routes and proxy settings. Select Check again after switching networks.
+- For account activity, open Network records and start recording manually. A check never starts recording, changes settings or blocks traffic. Missing evidence appears as Unknown.
 
 ## See it again
 

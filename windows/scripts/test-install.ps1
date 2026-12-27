@@ -11,8 +11,8 @@ $compiler = Join-Path $framework 'csc.exe'
 $arguments = @('/nologo','/target:exe','/main:InstallHarness','/reference:System.dll','/reference:System.Core.dll','/reference:System.Management.dll','/reference:System.Xaml.dll','/reference:System.Web.Extensions.dll','/reference:System.Drawing.dll','/reference:System.Windows.Forms.dll')
 foreach ($name in @('WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll','UIAutomationClient.dll','UIAutomationTypes.dll')) { $arguments += '/reference:' + (Join-Path $framework ('WPF/' + $name)) }
 $arguments += '/resource:' + $key + ',ClaudeLauncher.UpdateKey'
-$sources = @('src/ClaudeLauncher.cs','src/ProfileDeletion.cs','src/Updates.cs','src/Settings.cs','src/LocalFiles.cs','src/ConfigSync.cs','src/Projects.cs','src/Appearance.cs','src/DisplayNameReader.cs','src/Usage.cs','src/Diagnostics.cs','src/Handoff.cs','src/ProxyCheck.cs','src/SessionSync.cs','src/Organization.cs','src/SupportReport.cs','src/SidebarGroups.cs','src/Tutorial.cs','src/Storage.cs','src/LauncherUI.cs','tests/InstallHarness.cs') | ForEach-Object { Join-Path $projectRoot $_ }
-$sources += @('src/NetworkMonitorWindow.cs','src/ObserverRecordFile.cs','src/RestrictedObserverProcess.cs') | ForEach-Object { Join-Path $projectRoot $_ }
+$sources = @(& (Join-Path $PSScriptRoot 'Get-LauncherSources.ps1'))
+$sources += Join-Path $projectRoot 'tests/InstallHarness.cs'
 foreach ($kind in @('old','new')) {
     $folder = Join-Path $fixture $kind
     [IO.Directory]::CreateDirectory($folder) | Out-Null
@@ -20,7 +20,8 @@ foreach ($kind in @('old','new')) {
     & $compiler @arguments @extra ('/out:' + (Join-Path $folder 'ClaudeLauncher.exe')) @sources
     if ($LASTEXITCODE -ne 0) { throw 'Fixture compile failed' }
 }
-[Reflection.Assembly]::LoadFile((Join-Path $projectRoot 'artifacts/bin/ClaudeLauncher.exe')) | Out-Null
+# 由本次编译的夹具提供更新类型，避免使用旧构建目录中的程序。
+[Reflection.Assembly]::LoadFile((Join-Path $fixture 'new/ClaudeLauncher.exe')) | Out-Null
 $checks = 0
 foreach ($scenario in @('success','rollback','tamper')) {
     $incoming = Join-Path $fixture ($scenario + '/incoming'); $installed = Join-Path $fixture ($scenario + '/installed')

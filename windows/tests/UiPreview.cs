@@ -6,7 +6,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ClaudeLauncher;
-// 以合成进程状态离屏渲染四个页面与更新进度窗口；不扫描或启动 Claude，不打开桌面窗口。
+// 以合成进程状态离屏渲染六个页面与更新进度窗口；不扫描或启动 Claude，不打开桌面窗口。
 public static class UiPreview {
     static void Save(FrameworkElement root, Size size, string path, double dpi = 96) {
         Appearance.TranslateTree(root); root.Measure(size); root.Arrange(new Rect(size)); root.UpdateLayout();
@@ -73,6 +73,21 @@ public static class UiPreview {
         string[] names = { "instances", "accounts", "logs" };
         Directory.CreateDirectory(args[0]);
         for (int page = 0; page < 3; page++) Save(ui.Snapshot(page, state), new Size(1080, 720), Path.Combine(args[0], names[page] + ".png"));
+        var privacy=ui.BuildPrivacy();
+        var view=(PrivacyView)privacy.Content; privacy.Content=null;
+        var network=new PrivacySnapshot { RoutesKnown=true, Default4=true, Default6=true };
+        network.AddAdapter(false,new[]{System.Net.IPAddress.Parse("2606:4700:4700::1111")},
+            new[]{System.Net.IPAddress.Parse("192.168.0.1"),System.Net.IPAddress.Parse("2001:4860:4860::8888")});
+        network.ReadProxy(true,"127.0.0.1:7890",false,null,new System.Net.IPEndPoint[0]);
+        var evidence=new PrivacyEvidence();
+        evidence.Observe(2,"event",new[]{"dns","ipv6"});
+        view.Display(network,evidence,true);
+        Save(new System.Windows.Controls.Border { Background=privacy.Background,Child=view,Resources=privacy.Resources },
+            new Size(720,660),Path.Combine(args[0],"privacy.png"));
+        var networkPage=ui.Snapshot(LauncherUI.NetworkPage,state);
+        Save(networkPage,new Size(1080,720),Path.Combine(args[0],"network.png"));
+        Tree(networkPage).OfType<PrivacyView>().Single().Display(network,evidence,true);
+        Save(networkPage,new Size(1080,720),Path.Combine(args[0],"network-results.png"));
         var cardPage = ui.Snapshot(0, state);
         Save(cardPage, new Size(1080, 720), Path.Combine(args[0], "instances-150.png"), 144);
         var hoverCard = Tree(cardPage).OfType<System.Windows.Controls.Button>().Single(b => System.Windows.Automation.AutomationProperties.GetAutomationId(b) == "Profile2");
@@ -109,8 +124,6 @@ public static class UiPreview {
         var support = ui.BuildSupportDialog(new SupportResult { Summary = "发现 1 个问题、1 个注意事项", Text = "Claude 多开启动器 · 问题诊断\n版本 1.8.8；Windows 10.0.26200\n\n== 结论 ==\n  [问题] 账号 01：记录目录 claude-code-sessions\\… 被当作不安全，整层跳过：名字不是 GUID 的文件夹「backup」。这一部分的会话不会出现在同步窗口里。\n  [注意] P2「Beta」 在同步窗口里不显示：4 条会话在来源账号里是“已归档”。\n\n== 同步窗口 ==\n  会显示的项目：P1「Alpha」（9）\n  不会显示的项目：P2「Beta」、P3「Gamma」\n" }, @"C:\reports\diagnose.txt");
         var supportView = (FrameworkElement)support.Content; support.Content = null;
         Save(new System.Windows.Controls.Border { Background = support.Background, Child = supportView, Resources = support.Resources, Width = 720 }, new Size(720, 640), Path.Combine(args[0], "support-report.png"));
-        var offer = ui.BuildAsk("账号 02 已准备好", LauncherUI.InitialSyncOffer, new[] { "选择并同步…", "以后再说" }, 1, 0, index => { }); var offerView = (FrameworkElement)offer.Content; offer.Content = null;
-        Save(new System.Windows.Controls.Border { Background = offer.Background, Child = offerView, Resources = offer.Resources, Width = 520 }, new Size(520, 360), Path.Combine(args[0], "initial-sync.png"));
         // 更新进度窗口：下载中与校验中两种状态。
         var progress = ui.BuildUpdateProgress("1.7.2");
         var content = (FrameworkElement)progress.Window.Content;
@@ -126,6 +139,6 @@ public static class UiPreview {
         progress.Detail.Text = "请稍候，不要手动打开启动器。";
         Save(background, new Size(460, 300), Path.Combine(args[0], "update-install.png"));
         if (Directory.Exists(temp)) Directory.Delete(temp, true);
-        Console.WriteLine("PASS: four pages (including projects), six settings sections and two update states rendered offscreen; no desktop window opened.");
+        Console.WriteLine("PASS: six pages including network overview and results, six settings sections and two update states rendered offscreen. No desktop window opened.");
     }
 }

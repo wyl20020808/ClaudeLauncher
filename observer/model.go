@@ -322,6 +322,77 @@ func publicPeer(ip netip.Addr) bool {
 	}
 	return true
 }
+
+// Only tag already attributed observations. Never infer an outbound connection
+// from a listener, a local UDP binding, or an established pair alone.
+func (c *controller) privacySignals(r entry) []string {
+	if r.Account < 1 || r.Account > 10 {
+		return nil
+	}
+	switch r.Kind {
+	case "末跳记录匹配公网源地址":
+		ip, err := netip.ParseAddr(r.Egress)
+		if err != nil || !publicPeer(ip) {
+			return nil
+		}
+		code := "exit"
+		if r.USMatch == "exit-other" || r.USMatch == "exit-match" {
+			code = r.USMatch
+		}
+		// Compare only inside one recording and account. Concurrent routes and
+		// dual stack can also produce multiple IPs, so do not infer a failover.
+		first := &c.firstExit[r.Account]
+		if *first == "" {
+			*first = ip.Unmap().String()
+		} else if *first != ip.Unmap().String() {
+			return []string{code, "exit-multiple"}
+		}
+		return []string{code}
+	case "与预期节点不同", "已观察到代理出站", "已走指定代理":
+		if r.Kind == "与预期节点不同" || r.USMatch == "node-other" {
+			return []string{"node-other"}
+		}
+		return []string{"proxy"}
+	case "代理规则选择直连":
+		return []string{"direct"}
+	case "本机代理入口拒绝连接", "代理连接失败", "代理拒绝连接":
+		return []string{"failed"}
+	case "外联路径待核验", "跳过指定显式入口":
+		if r.Direction != "出站" {
+			return nil
+		}
+	case "指定网卡已观察到外发":
+		// Outbound direction was verified by packetEvidence.
+	default:
+		return nil
+	}
+	peer, err := netip.ParseAddrPort(r.Endpoint)
+	ip := peer.Addr().Unmap()
+	if err != nil || !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+		return nil
+	}
+	var signals []string
+	if r.Kind == "跳过指定显式入口" {
+		signals = append(signals, "bypass")
+	}
+	if ip.Is6() && publicPeer(ip) {
+		signals = append(signals, "ipv6")
+	}
+	switch peer.Port() {
+	case 53:
+		signals = append(signals, "dns")
+	case 853:
+		signals = append(signals, "dns853")
+	case 443:
+		if r.Protocol == "UDP" {
+			signals = append(signals, "udp443")
+		}
+	case 3478, 5349:
+		signals = append(signals, "stun")
+	}
+	return signals
+}
+
 func delta(n, old *uint64) *uint64 {
 	if n == nil || old == nil || *n < *old {
 		return nil

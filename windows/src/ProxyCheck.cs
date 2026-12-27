@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using Microsoft.Win32;
 
 namespace ClaudeLauncher {
-    // 启动新实例前的本机代理环境检测：只读当前用户的系统代理设置与网卡，仅探测本机回环端口，不访问外部网络。
+    // 仅读取系统代理配置、网卡和本机 TCP 监听表。不连接代理，不做 DNS 查询。
     public sealed class ProxyFinding {
         public string Kind, Host, Detail;
         public int Port;
@@ -68,19 +69,12 @@ namespace ClaudeLauncher {
             return System.Net.IPAddress.TryParse(h, out address) && System.Net.IPAddress.IsLoopback(address) ? address : null;
         }
 
-        // 只连接回环地址，不离开本机。
-        static bool LoopbackPortOpen(string host, int port) {
-            var address = LoopbackAddress(host);
-            if (address == null) return false;
-            try {
-                using (var client = new TcpClient(address.AddressFamily)) {
-                    var task = client.ConnectAsync(address, port);
-                    return task.Wait(800) && client.Connected;
-                }
-            } catch { return false; }
+        internal static bool IsListening(IPAddress address, int port, IEnumerable<IPEndPoint> listeners) {
+            if (address == null || !IPAddress.IsLoopback(address) || port < 1 || port > 65535) return false;
+            IPAddress any = address.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any;
+            return listeners.Any(p => p.Port == port && (p.Address.Equals(address) || p.Address.Equals(any)));
         }
 
-        // 阻塞（回环探测每项最多约 0.8 秒），在后台线程调用。
         public static bool Report(out List<string> lines) {
             int enable = 0; string server = null, pac = null;
             using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings")) {
@@ -93,25 +87,24 @@ namespace ClaudeLauncher {
             List<string> adapters;
             try { adapters = TunnelAdapters().ToList(); } catch (NetworkInformationException) { adapters = new List<string>(); }
             bool ok = false;
+            IPEndPoint[] listeners = null;
+            bool unavailable = false;
             lines = new List<string>();
             foreach (var f in Findings(enable, server, pac, adapters)) {
                 if (f.Kind == "TUN") { ok = true; lines.Add("✓ TUN／VPN 网卡：" + f.Detail); continue; }
                 if (f.Kind == "PAC") { ok = true; lines.Add("✓ 自动代理配置（PAC）：" + f.Detail); continue; }
                 string address = f.Host + ":" + f.Port;
-                if (LoopbackAddress(f.Host) == null) { ok = true; lines.Add("✓ " + f.Kind + " 代理：" + address + "（非本机地址，未探测）"); }
-                else if (LoopbackPortOpen(f.Host, f.Port)) { ok = true; lines.Add("✓ " + f.Kind + " 代理：" + address + "（本机端口可连接）"); }
-                else lines.Add("✗ " + f.Kind + " 代理：" + address + "（本机端口无响应，代理软件可能未运行）");
+                IPAddress local = LoopbackAddress(f.Host);
+                if (local == null) { ok = true; lines.Add("✓ " + f.Kind + " 代理：" + address + "（非本机地址，未探测）"); continue; }
+                if (listeners == null && !unavailable) {
+                    try { listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners(); }
+                    catch (NetworkInformationException) { unavailable = true; }
+                }
+                if (unavailable) lines.Add(f.Kind + " 代理：" + address + "（无法读取监听状态）");
+                else if (IsListening(local, f.Port, listeners)) { ok = true; lines.Add("✓ " + f.Kind + " 代理：" + address + "（本机有监听，未测试连接）"); }
+                else lines.Add("✗ " + f.Kind + " 代理：" + address + "（未见本机监听）");
             }
             if (lines.Count == 0) lines.Add("✗ 未检测到系统代理或 TUN／VPN 网卡");
-            var names = new List<string>();
-            foreach (var process in System.Diagnostics.Process.GetProcesses()) {
-                using (process) { try { names.Add(process.ProcessName); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { } }
-            }
-            string[] apps = ProxyApplications(names);
-            if (apps.Length > 0) {
-                lines.Add("正在运行的代理软件：" + string.Join("、", apps));
-                if (!ok) lines.Add("请在上述代理软件中开启系统代理或 TUN。");
-            }
             return ok;
         }
 

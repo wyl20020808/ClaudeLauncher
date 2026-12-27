@@ -750,7 +750,7 @@ internal static class SessionSyncTests {
         Check(corrupt && File.ReadAllText(linksFile) == "{", "a corrupt links file is reported and kept");
 
         // 多组织：唯一目录不读组织；多套时按当前组织选同名目录；无匹配、跨账号重复、读不到一律拒绝。
-        string currentOrg = Path.GetFileName(records), account = Path.GetFileName(Path.GetDirectoryName(records)), picked, problem; int reads = 0; string organization = currentOrg, why = null;
+        string currentOrg = Path.GetFileName(records), account = Path.GetFileName(Path.GetDirectoryName(records)), picked, problem; int reads = 0; string organization = currentOrg;
         SessionSync.OrganizationReader reader = (string at, out string reason) => { reads++; reason = organization == null ? "组织密钥不可用" : null; Check(at == profile, "reader gets the profile folder"); return organization; };
         Check(SessionSync.ResolveTarget(profiles, reader, out picked, out problem) && picked == null && reads == 0, "one folder never reads the organization");
         Check(SessionSync.TargetReady(profiles), "one account and organization folder is ready");
@@ -774,14 +774,7 @@ internal static class SessionSyncTests {
         Check(!SessionSync.TargetReady(profiles) && !SessionSync.ResolveTarget(profiles, reader, out picked, out problem), "an unexpected folder makes the location unsafe");
         Directory.Delete(stray);
 
-        // 新账号提示：只看目录名和进程状态；运行中或还没目录时继续等；已删的不再等。
-        var gone = new List<int>(); Func<int, bool> yes = n => true, no = n => false;
-        Check(LauncherUI.InitialSyncAccount(new int[0], gone, yes, no, yes) == 0, "nothing waiting");
-        Check(LauncherUI.InitialSyncAccount(new[] { 3 }, gone, yes, yes, yes) == 0 && gone.Count == 0, "running account keeps waiting");
-        Check(LauncherUI.InitialSyncAccount(new[] { 3 }, gone, yes, no, no) == 0 && gone.Count == 0, "account without its folder keeps waiting");
-        Check(LauncherUI.InitialSyncAccount(new[] { 3 }, gone, no, no, yes) == 0 && gone.SequenceEqual(new[] { 3 }), "deleted account stops waiting");
-        gone.Clear();
-        Check(LauncherUI.InitialSyncAccount(new[] { 0, 11, 4, 5 }, gone, n => n == 5, no, yes) == 5 && gone.SequenceEqual(new[] { 0, 11, 4 }), "skips invalid and gone, offers the ready one");
+        Check(typeof(LauncherUI).GetMethod("OfferInitialSyncIfReady", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic) == null, "No polling for a newly created account");
         OrganizationChecks(root);
     }
 

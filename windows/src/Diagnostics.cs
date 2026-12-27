@@ -6,40 +6,6 @@ using System.Text;
 using System.Web.Script.Serialization;
 
 namespace ClaudeLauncher {
-    public sealed class ProcessWatch : IDisposable {
-        readonly System.Collections.Generic.Dictionary<string, Process> processes = new System.Collections.Generic.Dictionary<string, Process>();
-        // 只查 Refresh 即将释放的原句柄。null 表示原进程仍在运行，本轮清单不可信。
-        internal string ExitSummary(Instance row) {
-            Process process;
-            if (processes.TryGetValue(row.Identity, out process)) {
-                try {
-                    if (!process.HasExited) return null;
-                    return "已退出，退出码 " + process.ExitCode + "，退出时间 " + process.ExitTime.ToUniversalTime().ToString("o");
-                } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
-            }
-            return "未核实退出";
-        }
-        public void Refresh(System.Collections.Generic.IEnumerable<Instance> latest) {
-            var rows = latest.Where(x => x.Started != DateTime.MinValue).ToArray();
-            foreach (string key in processes.Keys.Where(key => !rows.Any(row => row.Identity == key)).ToArray()) { processes[key].Dispose(); processes.Remove(key); }
-            foreach (var row in rows.Where(row => !processes.ContainsKey(row.Identity))) {
-                Process process = null;
-                try {
-                    int slot = row.Number, id = row.ProcessId;
-                    process = Process.GetProcessById(id);
-                    if (process.StartTime.ToUniversalTime().Ticks / 10 != row.Started.ToUniversalTime().Ticks / 10) { process.Dispose(); continue; }
-                    string started = row.Started.ToString("o");
-                    var observed = process;
-                    process.Exited += delegate {
-                        try { Diagnostics.Write("account_process_exit", "slot=" + slot + "; pid=" + id + "; started=" + started + "; exitCode=" + observed.ExitCode + "; exitCode 不单独证明退出原因"); }
-                        catch (Exception error) { Diagnostics.Error("process_exit_read_error", error); }
-                    };
-                    process.EnableRaisingEvents = true; processes.Add(row.Identity, process);
-                } catch { if (process != null) process.Dispose(); }
-            }
-        }
-        public void Dispose() { foreach (var process in processes.Values) process.Dispose(); processes.Clear(); }
-    }
     public static class Diagnostics {
         internal static string LastError;
         internal static bool Disabled;

@@ -837,7 +837,7 @@ namespace ClaudeLauncher {
                 Remove(transcriptTemp); Remove(recordTemp);
             }
         }
-        internal static Action<string> BeforePublish; // 只供自检制造“新正文发布失败”，正式运行为 null。
+        internal static Action<string> BeforePublish = null; // 只供自检制造“新正文发布失败”，正式运行为 null。
         static string Kept(ref string aside, string format) { string name = Path.GetFileName(aside); aside = null; return String.Format(format, name); }
     }
 }

@@ -7,7 +7,7 @@ $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 if (-not (Test-Path (Join-Path $framework 'csc.exe'))) { $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319' }
 $compiler = Join-Path $framework 'csc.exe'
 $references = @('System.dll', 'System.Core.dll', 'System.Management.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll')
-foreach ($name in @('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll', 'UIAutomationClient.dll', 'UIAutomationTypes.dll')) { $references += Join-Path $framework ('WPF\' + $name) }
+foreach ($name in @('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll', 'UIAutomationTypes.dll')) { $references += Join-Path $framework ('WPF\' + $name) }
 $arguments = @('/nologo', '/optimize+', '/platform:anycpu', '/utf8output')
 foreach ($reference in $references) { $arguments += '/reference:' + $reference }
 $icon = Join-Path $projectRoot 'assets/app.ico'
@@ -48,16 +48,15 @@ foreach ($name in @('src/SessionSync.cs', 'src/Organization.cs', 'src/SupportRep
     if ($hit) { throw ('Network or process API in ' + $name + ':' + $hit.LineNumber) }
 }
 # 已发布的 Windows 主程序不应含控制外部窗口、关闭客户端或注册账号热键的入口。
-$windowControl = Select-String -Path (Join-Path $projectRoot 'src/*.cs') -Pattern '\b(SetForegroundWindow|ShowWindow(?:Async)?|SwitchToThisWindow|BringWindowToTop|CloseMainWindow|RegisterHotKey|UnregisterHotKey)\s*\(' | Select-Object -First 1
+$windowControl = Select-String -Path (Join-Path $projectRoot 'src/*.cs'), (Join-Path $projectRoot 'installer/ClaudeLauncher.iss') -Pattern '\b(SetForegroundWindow|ShowWindow(?:Async)?|SwitchToThisWindow|BringWindowToTop|CloseMainWindow|Kill|SendMessage|PostMessage|GetWindowText(?:Length)?|RegisterWindowMessage|RegisterHotKey|UnregisterHotKey)\s*\(' | Select-Object -First 1
 if ($windowControl) { throw ('Unexpected window control in ' + $windowControl.Path + ':' + $windowControl.LineNumber) }
+$activeRead = Select-String -Path (Join-Path $projectRoot 'src/*.cs') -Pattern '\b(AutomationElement|TcpClient|UdpClient|ConnectAsync|PopupWatch|ProcessWatch|AddAutomation\w*Handler|SetWinEventHook|SetWindowsHookEx)\b' | Select-Object -First 1
+if ($activeRead) { throw ('Unexpected external observation in ' + $activeRead.Path + ':' + $activeRead.LineNumber) }
 $output = Join-Path $bin 'ClaudeLauncher.exe'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-observer.ps1') -OutputDirectory $bin -Test
 if ($LASTEXITCODE -ne 0) { throw 'Observer build failed.' }
 $arguments += '/resource:' + (Join-Path $bin 'observer.sha256') + ',ClaudeMaster.ObserverHash'
-$sources = @((Join-Path $projectRoot 'src/ClaudeLauncher.cs'), (Join-Path $projectRoot 'src/ProfileDeletion.cs'), (Join-Path $projectRoot 'src/Diagnostics.cs'), (Join-Path $projectRoot 'src/Updates.cs'), (Join-Path $projectRoot 'src/Usage.cs'), (Join-Path $projectRoot 'src/Settings.cs'), (Join-Path $projectRoot 'src/LocalFiles.cs'), (Join-Path $projectRoot 'src/ConfigSync.cs'), (Join-Path $projectRoot 'src/Projects.cs'), (Join-Path $projectRoot 'src/Appearance.cs'), (Join-Path $projectRoot 'src/DisplayNameReader.cs'), (Join-Path $projectRoot 'src/Handoff.cs'), (Join-Path $projectRoot 'src/ProxyCheck.cs'), (Join-Path $projectRoot 'src/SessionSync.cs'), (Join-Path $projectRoot 'src/Organization.cs'), (Join-Path $projectRoot 'src/SupportReport.cs'), (Join-Path $projectRoot 'src/SidebarGroups.cs'), (Join-Path $projectRoot 'src/Tutorial.cs'), (Join-Path $projectRoot 'src/Storage.cs'), (Join-Path $projectRoot 'src/LauncherUI.cs'))
-$sources += Join-Path $projectRoot 'src/NetworkMonitorWindow.cs'
-$sources += Join-Path $projectRoot 'src/ObserverRecordFile.cs'
-$sources += Join-Path $projectRoot 'src/RestrictedObserverProcess.cs'
+$sources = @(& (Join-Path $PSScriptRoot 'Get-LauncherSources.ps1'))
 & $compiler @arguments /target:winexe ('/win32icon:' + $icon) ('/win32manifest:' + (Join-Path $projectRoot 'src/app.manifest')) ('/out:' + $output) @sources
 if ($LASTEXITCODE -ne 0) { throw 'GUI build failed.' }
 $test = Join-Path $bin 'LauncherTests.exe'
@@ -70,7 +69,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Launcher tests failed.' }
 & $output --self-test | Write-Output
 if ($LASTEXITCODE -ne 0) { throw 'Self-test failed.' }
 if ($Preview) {
-    # 离屏渲染四个页面到 artifacts/previews，不打开桌面窗口、不启动 Claude。
+    # 离屏渲染六个页面到 artifacts/previews，不打开桌面窗口、不启动 Claude。
     $previewExe = Join-Path $bin 'UiPreview.exe'
     & $compiler @arguments /target:exe /main:UiPreview ('/out:' + $previewExe) @sources (Join-Path $projectRoot 'tests/UiPreview.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Preview build failed.' }
