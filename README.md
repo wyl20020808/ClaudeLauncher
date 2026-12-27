@@ -25,6 +25,8 @@
 
 ## 目录
 
+开发交接见 [macOS 网络检测](docs/HANDOFF-macos-network-check.md)。当前优先完成 Mac 端，Windows 2.0.5 暂不发布。
+
 - [功能](#功能)
 - [安装](#安装)
 - [使用](#使用)
